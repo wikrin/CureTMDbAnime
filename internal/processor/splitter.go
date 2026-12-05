@@ -143,6 +143,23 @@ func (ss *SeasonSplitter) CachedLogicSeries(tmdbID int) (*model.LogicSeries, boo
 	}
 }
 
+// MappingSnapshot 返回当前映射，或刷新失败时使用的有期限的备用快照；
+// 读取快照不会发起来源查询。
+func (ss *SeasonSplitter) MappingSnapshot(tmdbID int) *model.LogicSeries {
+	if logic, found := ss.CachedLogicSeries(tmdbID); found {
+		return logic
+	}
+	ss.buildMu.Lock()
+	defer ss.buildMu.Unlock()
+	ss.initLogicCacheLocked()
+	entry, _ := ss.lastGoodCache.Get(fmt.Sprintf("logic_series_%d", tmdbID))
+	logic, _ := entry.(*model.LogicSeries)
+	if logic != nil {
+		logger.Debug("读取备用分季映射: tmdbID=%d", tmdbID)
+	}
+	return logic
+}
+
 // GetLogicSeries 按 ID 合并构建；调用方只控制自己的等待，
 // 共享任务保留请求上下文值，并使用独立且有上限的执行时间。
 func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*model.LogicSeries, *model.ServiceError) {

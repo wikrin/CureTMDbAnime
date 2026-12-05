@@ -2,7 +2,6 @@ package references
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -393,10 +392,6 @@ func (b *BangumiAPIClient) Episodes(ctx context.Context, bid int) ([]map[string]
 	return results, nil
 }
 
-func metadataLookupAborted(err error) bool {
-	return net.IsMetadataBusy(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-}
-
 // 递归获取所有续集条目 ID
 func (b *BangumiAPIClient) GetAllSequels(ctx context.Context, bid int) ([]int, error) {
 	result := make(map[int]struct{})
@@ -416,9 +411,7 @@ func (b *BangumiAPIClient) GetAllSequels(ctx context.Context, bid int) ([]int, e
 
 		related, err := b.Subjects(ctx, currentBID)
 		if err != nil {
-			if metadataLookupAborted(err) {
-				lookupErr = err
-			}
+			lookupErr = fmt.Errorf("Bangumi ID %d 续集关系查询失败: %w", currentBID, err)
 			if net.IsMetadataBusy(err) {
 				logger.Debug("错误=%v", err)
 			} else {
@@ -477,18 +470,9 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 	for _, sid := range sids {
 		detail, err := b.Detail(ctx, sid)
 		if err != nil {
-			if metadataLookupAborted(err) {
-				return nil, err
-			}
-			if net.IsMetadataBusy(err) {
-				logger.Debug("获取 Bangumi ID %d 的详情时出错: 错误=%v", sid, err)
-			} else {
-				logger.Error("获取 Bangumi ID %d 的详情时出错: 错误=%v", sid, err)
-			}
-			continue
+			return nil, fmt.Errorf("Bangumi ID %d 详情查询失败: %w", sid, err)
 		} else if detail == nil {
-			logger.Warn("Bangumi ID %d 详情为空", sid)
-			continue
+			return nil, fmt.Errorf("Bangumi ID %d 详情为空", sid)
 		} else if detail[BangumiPlatform] != nil && ForbiddenBangumiPlatforms.Contains(detail[BangumiPlatform].(string)) {
 			logger.Info("%s ID=%d, %s in %s, 跳过处理", detail[BangumiNameCN], sid, detail[BangumiPlatform], ForbiddenBangumiPlatforms.ToSlice())
 			continue
@@ -527,17 +511,7 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 		} else {
 			isSortEqualEp, err := b.IsFirstEpisodeSequential(ctx, sid)
 			if err != nil {
-				if metadataLookupAborted(err) {
-					return nil, err
-				}
-				if net.IsMetadataBusy(err) {
-					logger.Debug("错误=%v", err)
-				} else {
-					logger.Error("错误=%v", err)
-				}
-				bgmSeasons[num].EpisodeCount += eps
-				bgmSeasons[num].EpisodeCountEstimated = bgmSeasons[num].EpisodeCountEstimated || estimated
-				continue
+				return nil, fmt.Errorf("Bangumi ID %d 集序查询失败: %w", sid, err)
 			}
 
 			if isSortEqualEp {

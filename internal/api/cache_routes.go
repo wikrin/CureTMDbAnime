@@ -13,8 +13,7 @@ import (
 )
 
 func GetLogic(tmdbID int) *model.LogicSeries {
-	logic, _ := processor.GetSeasonSplitterInstance().CachedLogicSeries(tmdbID)
-	return logic
+	return processor.GetSeasonSplitterInstance().MappingSnapshot(tmdbID)
 }
 
 // 注册缓存 API 路由

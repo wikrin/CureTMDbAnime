@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sort"
 	"sync"
+	"time"
 
 	"curetmdbanime/internal/collection"
 	"curetmdbanime/internal/logger"
@@ -134,6 +135,10 @@ func (s *TVService) GetSeasonDetail(ctx context.Context, tmdbID, seasonNumber in
 			logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
 		}
 		if logicSeries == nil {
+			if net.IsMetadataBusy(err) && ctx.Err() == nil {
+				logger.WarnThrottled("季详情繁忙回退", 30*time.Second, "分季构建暂不可用，返回原始季详情: tmdbID=%d, 季号=%d, 原因=本地配额繁忙", tmdbID, seasonNumber)
+				return s.getUpstreamSeasonDetail(ctx, tmdbID, seasonNumber, params)
+			}
 			return nil, err
 		}
 	}

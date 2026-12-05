@@ -301,12 +301,14 @@ func TestGetLogicSeriesRejectsPartialBuildAndRetainsGoodSnapshot(t *testing.T) {
 	require.Same(t, good, logic, "failed refresh should retain last complete mapping")
 	_, found = ss.CachedLogicSeries(7)
 	require.False(t, found, "failed refresh must remain retryable")
+	require.Same(t, good, ss.MappingSnapshot(7), "mapping endpoint must expose the snapshot used by metadata responses")
 	// 当前缓存过期或被删除，不能使已返回的快照失效。
 	require.Len(t, good.Seasons[0].EpisodesMap, 10)
 	ss.lastGoodCache.Delete("logic_series_7")
 	logic, err = ss.GetLogicSeries(context.Background(), 7, original, nil)
 	require.NotNil(t, err)
 	require.Nil(t, logic, "stale fallback is bounded")
+	require.Nil(t, ss.MappingSnapshot(7), "mapping endpoint must respect the same stale lifetime")
 }
 
 func TestBuildLogicSeriesRejectsRequiredSpecialFailure(t *testing.T) {
