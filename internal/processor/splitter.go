@@ -529,6 +529,8 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	if err != nil {
 		return nil, err
 	}
+	cadence := analyzeEpisodeCadence(RawEps)
+	logger.Debug("播出周期诊断: tmdbID=%d, 剧集数=%d, 有效日期=%d, 缺失或无效日期=%d, 间隔中位数=%.1f天, 连续比例=%.0f%%, 长休播=%d, 异常间隔=%d, 同日间隔=%d, 用途=仅诊断", tmdbID, len(RawEps), cadence.dated, cadence.missing, cadence.medianDays, cadence.continuity*100, cadence.hiatus, cadence.irregular, cadence.sameDay)
 
 	// 只有参照条目能定义分季边界，最后一个已知季接收溢出集数；
 	// 即使没有剩余原始剧集，显式引用仍保留指定位置。
@@ -768,36 +770,32 @@ func (ss *SeasonSplitter) flattenAndSortEpisodes(rawSeasons []map[string]any) ([
 	var allEpisodes []map[string]any
 
 	for _, season := range rawSeasons {
-		if sn, ok := season["season_number"].(float64); ok {
-			seasonNumberInt := int(sn)
-
-			// 使用辅助函数统一获取 episodes 列表
-			episodes := getEpisodesAsMapSlice(season["episodes"])
-
-			// 遍历 episodes 列表，添加季号并收集所有剧集
-			for _, ep := range episodes {
-				ep["season_number"] = seasonNumberInt
-				allEpisodes = append(allEpisodes, ep)
-			}
+		seasonNumber := collection.GetInt(season, "season_number")
+		for _, ep := range getEpisodesAsMapSlice(season["episodes"]) {
+			ep["season_number"] = seasonNumber
+			allEpisodes = append(allEpisodes, ep)
 		}
 	}
 
-	sort.Slice(allEpisodes, func(i, j int) bool {
-		dateI := collection.GetString(allEpisodes[i], "air_date")
-		dateJ := collection.GetString(allEpisodes[j], "air_date")
-		// 都有日期, 正常比较
-		if dateI != "" && dateJ != "" {
+	// 并发抓取的完成顺序不能决定同日剧集或无日期剧集的排序。
+	// 位置完全相同时，稳定排序保留原始来源顺序。
+	sort.SliceStable(allEpisodes, func(i, j int) bool {
+		left, right := allEpisodes[i], allEpisodes[j]
+		dateI, dateJ := validEpisodeDate(left), validEpisodeDate(right)
+		if dateI != dateJ {
+			if dateI == "" {
+				return false
+			}
+			if dateJ == "" {
+				return true
+			}
 			return dateI < dateJ
 		}
-		// 仅一个为空，有日期排前面
-		if dateI == "" && dateJ != "" {
-			return false // dateI (空) 排在后面
+		for _, key := range []string{"season_number", "episode_number", "id"} {
+			if a, b := collection.GetInt(left, key), collection.GetInt(right, key); a != b {
+				return a < b
+			}
 		}
-		if dateI != "" && dateJ == "" {
-			return true // dateJ (空) 排在后面
-		}
-
-		// 都为空，保持相对顺序
 		return false
 	})
 
