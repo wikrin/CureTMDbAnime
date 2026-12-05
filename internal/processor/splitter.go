@@ -25,6 +25,8 @@ import (
 const (
 	logicCacheTTL     = 5 * time.Hour
 	logicBuildTimeout = 30 * time.Second
+	// 将最近一次完整修正映射额外保留一个缓存周期。
+	logicLastGoodTTL = 2 * logicCacheTTL
 )
 
 var (
@@ -48,13 +50,14 @@ func GetSeasonSplitterInstance() *SeasonSplitter {
 
 // 处理剧集季分割逻辑
 type SeasonSplitter struct {
-	cureTMDb     *references.CureTMDb
-	bangumiAPI   *references.BangumiAPIClient
-	tvdbAPI      *references.TVDBClient
-	upstreamTMDB *UpstreamTMDB
-	logicCache   *cache.Cache
-	buildMu      sync.Mutex
-	builds       map[int]*logicBuild
+	cureTMDb      *references.CureTMDb
+	bangumiAPI    *references.BangumiAPIClient
+	tvdbAPI       *references.TVDBClient
+	upstreamTMDB  *UpstreamTMDB
+	logicCache    *cache.Cache
+	lastGoodCache *cache.Cache
+	buildMu       sync.Mutex
+	builds        map[int]*logicBuild
 }
 
 // 构建由分季器持有，不属于首个调用方。关闭 done 通道后，
@@ -109,6 +112,9 @@ func (ss *SeasonSplitter) GetLogicCache() *cache.Cache {
 func (ss *SeasonSplitter) initLogicCacheLocked() {
 	if ss.logicCache == nil {
 		ss.logicCache = cache.New(logicCacheTTL, 10*time.Minute)
+	}
+	if ss.lastGoodCache == nil {
+		ss.lastGoodCache = cache.New(logicLastGoodTTL, 10*time.Minute)
 	}
 	if ss.builds == nil {
 		ss.builds = make(map[int]*logicBuild)
@@ -178,10 +184,17 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 			build.logic = logic
 			if err != nil {
 				build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
+				if previous, found := ss.lastGoodCache.Get(cacheKey); found {
+					build.logic, _ = previous.(*model.LogicSeries)
+					_, expires, _ := ss.lastGoodCache.GetWithExpiration(cacheKey)
+					logger.Warn("分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
+				}
 			} else if logic != nil {
 				ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
+				ss.lastGoodCache.Set(cacheKey, logic, cache.DefaultExpiration)
 			} else if originalInfo != nil {
 				ss.logicCache.Set(cacheKey, checkedUnmodified{}, cache.DefaultExpiration)
+				ss.lastGoodCache.Delete(cacheKey)
 			}
 			delete(ss.builds, tmdbID)
 			close(build.done)
@@ -389,7 +402,11 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 		return nil, nil
 	}
 	seasonEpisodeCounts := tvShow.SeasonEpisodeCounts()
-	if !seriesEntry.HasInconsistent(seasonEpisodeCounts) {
+	hasIncludes := false
+	for _, season := range seriesEntry.Seasons {
+		hasIncludes = hasIncludes || len(season.Include) > 0
+	}
+	if !hasIncludes && !seriesEntry.HasInconsistent(seasonEpisodeCounts) {
 		logger.Info("剧集各季度集数一致，使用原始数据: Seasons=%v", seasonEpisodeCounts)
 		return nil, nil
 	}
@@ -398,49 +415,66 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 }
 
 // 并发从 TMDb 获取指定剧集季详情
-func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbID int, series *model.SeriesEntry, maxSeason int, params url.Values) []map[string]any {
-	var rawSeasonsMu sync.Mutex
-	rawSeasons := []map[string]any{}
-	var fetchWg sync.WaitGroup
-
-	for s := series.MinSeason(); s <= maxSeason; s++ {
-		fetchWg.Add(1)
-		go func(seasonNum int) {
-			defer fetchWg.Done()
-			if seasonDetail, err := ss.upstreamTMDB.GetSeasonDetail(ctx, tmdbID, seasonNum, params); err == nil && seasonDetail != nil {
-				rawSeasonsMu.Lock()
-				rawSeasons = append(rawSeasons, seasonDetail)
-				rawSeasonsMu.Unlock()
-			} else if err != nil {
-				logger.Error("获取上游季详情失败: TMDB ID=%d, 季数=%d, 错误=%v", tmdbID, seasonNum, err)
+func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbID int, maxSeason int, params url.Values) ([]map[string]any, error) {
+	var mu sync.Mutex
+	rawSeasons := make([]map[string]any, maxSeason)
+	var failures []error
+	var wg sync.WaitGroup
+	for number := 1; number <= maxSeason; number++ {
+		wg.Add(1)
+		go func(number int) {
+			defer wg.Done()
+			season, err := ss.upstreamTMDB.GetSeasonDetail(ctx, tmdbID, number, params)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				logger.Warn("分季构建数据不完整，放弃本次映射: tmdbID=%d, 原始季=%d, 原因=%v", tmdbID, number, err)
+				failures = append(failures, fmt.Errorf("season %d: %w", number, err))
+			} else if season == nil || getEpisodesAsMapSlice(season["episodes"]) == nil {
+				logger.Warn("分季构建数据不完整，放弃本次映射: tmdbID=%d, 原始季=%d, 原因=季度详情缺少剧集数据", tmdbID, number)
+				failures = append(failures, fmt.Errorf("season %d: missing episode data", number))
+			} else {
+				rawSeasons[number-1] = season
 			}
-		}(s)
+		}(number)
 	}
-
-	fetchWg.Wait()
-	return rawSeasons
+	wg.Wait()
+	if err := errors.Join(failures...); err != nil {
+		return nil, err
+	}
+	return rawSeasons, nil
 }
 
 // 从原始信息和 SeriesEntry 构建 LogicSeries
 func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvShow model.TVShow, series *model.SeriesEntry, params url.Values) (*model.LogicSeries, error) {
+	voteAverage := 0.0
+	if tvShow.VoteAverage != nil {
+		voteAverage = *tvShow.VoteAverage
+	}
 	logicSeries := &model.LogicSeries{
 		Name:        series.Name,
-		VoteAverage: *tvShow.VoteAverage,
+		VoteAverage: voteAverage,
 		PosterPath:  tvShow.PosterPath,
 		Overview:    tvShow.Overview,
 		Seasons:     []*model.LogicSeason{},
 	}
 
-	maxSeason := tvShow.NumberOfSeasons
+	maxSeason := max(0, tvShow.NumberOfSeasons)
 	// 索引 (含第 0 季)
 	rawEpLookup := make(map[string]map[string]any)
 	// 获取季详情 (不含第 0 季)
-	rawSeasons := ss.fetchRawSeasonsConcurrently(ctx, tmdbID, series, maxSeason, params)
+	rawSeasons, err := ss.fetchRawSeasonsConcurrently(ctx, tmdbID, maxSeason, params)
+	if err != nil {
+		return nil, err
+	}
 
 	if series.HasAnySpecialSeason() {
 		seasonDetail, err := ss.upstreamTMDB.GetSeasonDetail(ctx, tmdbID, 0, params)
 		if err != nil {
-			logger.Error("获取上游特殊季详情失败: TMDB ID=%d, 错误=%v", tmdbID, err)
+			return nil, fmt.Errorf("special season: %w", err)
+		}
+		if seasonDetail == nil || getEpisodesAsMapSlice(seasonDetail["episodes"]) == nil {
+			return nil, fmt.Errorf("special season: missing episode data")
 		}
 		if seasonDetail != nil {
 			episodesData := getEpisodesAsMapSlice(seasonDetail["episodes"])
@@ -682,7 +716,7 @@ func getEpisodesAsMapSlice(episodesField any) []map[string]any {
 
 	// 如果不是，尝试断言为 []any，然后逐个元素转换为 map[string]any
 	if episodesAny, ok := episodesField.([]any); ok {
-		var result []map[string]any
+		result := make([]map[string]any, 0, len(episodesAny))
 		for _, ep := range episodesAny {
 			if epMap, ok := ep.(map[string]any); ok {
 				result = append(result, epMap)

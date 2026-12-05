@@ -266,3 +266,72 @@ func TestGetLogicSeriesReferenceFailureNotNegativeCached(t *testing.T) {
 	require.True(t, found)
 	require.EqualValues(t, 2, calls.Load())
 }
+
+func TestGetLogicSeriesRejectsPartialBuildAndRetainsGoodSnapshot(t *testing.T) {
+	var fail atomic.Bool
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/3/tv/7/season/2" {
+			if fail.Load() {
+				w.WriteHeader(503)
+				_, _ = w.Write([]byte(`{"status_message":"temporary"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rawTestSeason(2, 0))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rawTestSeason(1, 10))
+	})
+	configureSplitterReference(t, ss, `{"7":{"seasons":[{"season_number":1,"episode_count":8}]}}`)
+	original := originalTestShow()
+	original["number_of_seasons"] = 2
+	fail.Store(true)
+	logic, err := ss.GetLogicSeries(context.Background(), 7, original, nil)
+	require.NotNil(t, err)
+	require.Nil(t, logic)
+	_, found := ss.CachedLogicSeries(7)
+	require.False(t, found, "partial build must not be cached")
+	fail.Store(false)
+	good, err := ss.GetLogicSeries(context.Background(), 7, original, nil)
+	require.Nil(t, err)
+	require.NotNil(t, good)
+	ss.GetLogicCache().Delete("logic_series_7")
+	fail.Store(true)
+	logic, err = ss.GetLogicSeries(context.Background(), 7, original, nil)
+	require.NotNil(t, err)
+	require.Same(t, good, logic, "failed refresh should retain last complete mapping")
+	_, found = ss.CachedLogicSeries(7)
+	require.False(t, found, "failed refresh must remain retryable")
+	// 当前缓存过期或被删除，不能使已返回的快照失效。
+	require.Len(t, good.Seasons[0].EpisodesMap, 10)
+	ss.lastGoodCache.Delete("logic_series_7")
+	logic, err = ss.GetLogicSeries(context.Background(), 7, original, nil)
+	require.NotNil(t, err)
+	require.Nil(t, logic, "stale fallback is bounded")
+}
+
+func TestBuildLogicSeriesRejectsRequiredSpecialFailure(t *testing.T) {
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/3/tv/7/season/0" {
+			w.WriteHeader(503)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rawTestSeason(1, 10))
+	})
+	zero, one := 0, 1
+	vote := 8.0
+	entry := &model.SeriesEntry{Seasons: []*model.SeasonEntry{{SeasonNumber: 1, EpisodeCount: 8, Include: []*model.IncludeEntry{{Order: 1, Count: 1, SeasonNumber: &zero, EpisodeNumber: &one, Type: "tv"}}}}}
+	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{NumberOfSeasons: 1, VoteAverage: &vote}, entry, nil)
+	require.Error(t, err)
+	require.Nil(t, logic)
+}
+
+func TestGetLogicSeriesHonorsIncludesWithMatchingCounts(t *testing.T) {
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(rawTestSeason(1, 1)) })
+	configureSplitterReference(t, ss, `{"7":{"seasons":[{"season_number":1,"episode_count":10,"include":[{"order":1,"season_number":1,"episode_number":1,"count":1}]}]}}`)
+	logic, err := ss.GetLogicSeries(context.Background(), 7, originalTestShow(), nil)
+	require.Nil(t, err)
+	require.NotNil(t, logic)
+	require.Equal(t, 1, logic.Seasons[0].EpisodesMap[1].EpisodeNum())
+	require.Len(t, logic.Seasons[0].EpisodesMap, 1, "included local episode must not be consumed again")
+}

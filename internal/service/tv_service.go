@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -30,26 +31,19 @@ func NewTVService() *TVService {
 
 // 确保给定 tmdbID 的 LogicSeries 已加载到缓存
 // 这是处理自定义剧集逻辑的前提
-func (s *TVService) ensureLogicLoaded(ctx context.Context, tmdbID int, params url.Values) *model.ServiceError {
-	if _, found := s.splitter.CachedLogicSeries(tmdbID); found {
-		return nil
+// 直接返回快照，避免缓存条目在查询后立即过期造成不一致。
+func (s *TVService) ensureLogicLoaded(ctx context.Context, tmdbID int, params url.Values) (*model.LogicSeries, *model.ServiceError) {
+	if logic, found := s.splitter.CachedLogicSeries(tmdbID); found {
+		return logic, nil
 	}
-	// 尝试从上游获取原始信息
-	originalTVShowData, err := s.upstream.GetTVDetail(ctx, tmdbID, params)
+	original, err := s.upstream.GetTVDetail(ctx, tmdbID, params)
 	if err != nil {
-		logger.Error("upstream.GetTVDetail 获取上游电视剧详情失败: %v", err)
-		return err
+		return nil, err
 	}
-	if originalTVShowData == nil {
-		return model.NewServiceError(http.StatusNotFound, fmt.Sprintf("未找到 TMDB ID %d 的电视剧详情", tmdbID), nil)
+	if original == nil {
+		return nil, model.NewServiceError(http.StatusNotFound, fmt.Sprintf("未找到 TMDB ID %d 的电视剧详情", tmdbID), nil)
 	}
-
-	_, err = s.splitter.GetLogicSeries(ctx, tmdbID, originalTVShowData, params)
-	if err != nil {
-		logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
-		return err
-	}
-	return nil
+	return s.splitter.GetLogicSeries(ctx, tmdbID, original, params)
 }
 
 // 获取电视剧详情，并应用自定义逻辑
@@ -127,21 +121,20 @@ func (s *TVService) applyTVLogicAndTransform(tmdbID int, originalTVShowData map[
 
 // 获取季详情，并应用自定义逻辑（如果可用）
 func (s *TVService) GetSeasonDetail(ctx context.Context, tmdbID, seasonNumber int, params url.Values) (*model.Season, *model.ServiceError) {
-	err := s.ensureLogicLoaded(ctx, tmdbID, params)
+	logicSeries, err := s.ensureLogicLoaded(ctx, tmdbID, params)
 	if err != nil {
 		logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
-		return nil, err
+		if logicSeries == nil {
+			return nil, err
+		}
 	}
 
-	// 尝试从缓存中获取剧集逻辑
-	logicSeries, _ := s.splitter.CachedLogicSeries(tmdbID)
 	if logicSeries != nil {
 
 		// 尝试合并并返回逻辑季信息
 		logicSeason, mergeErr := s.fetchAndMergeLogicSeasonEpisodes(ctx, tmdbID, seasonNumber, params, logicSeries)
 		if mergeErr != nil {
-			logger.Warn("合并逻辑季剧集失败，回退到上游数据: TMDB ID=%d, 季号=%d, 错误=%v", tmdbID, seasonNumber, mergeErr)
-			return s.getUpstreamSeasonDetail(ctx, tmdbID, seasonNumber, params)
+			return nil, model.NewServiceError(http.StatusBadGateway, "合并逻辑季剧集失败", mergeErr)
 		}
 		if logicSeason != nil {
 			return logicSeason, nil
@@ -154,94 +147,116 @@ func (s *TVService) GetSeasonDetail(ctx context.Context, tmdbID, seasonNumber in
 
 // 获取原始季的剧集数据
 // 根据 LogicSeries 进行剧集重映射和聚合，生成逻辑季的 model.Season
-func (s *TVService) fetchAndMergeLogicSeasonEpisodes(ctx context.Context, tmdbID, seasonNumber int, params url.Values, logicSeries *model.LogicSeries) (*model.Season, error) {
-	logicSeasonInfo := logicSeries.SeasonInfo(seasonNumber)
-	if logicSeasonInfo == nil {
-		return nil, nil // 未找到对应的逻辑季信息
+// 来源包含剧集 ID，避免显式跨剧引用发生冲突。
+type episodeSource struct {
+	kind       string
+	id, season int
+}
+
+func mappingSource(tmdbID int, mapping *model.EpisodeMap) (episodeSource, error) {
+	id := tmdbID
+	if mapping.TMDBID != nil {
+		id = *mapping.TMDBID
 	}
+	if mapping.Type == "tv" && mapping.SeasonNumber != nil {
+		return episodeSource{kind: "tv", id: id, season: *mapping.SeasonNumber}, nil
+	}
+	if mapping.Type == "movie" && mapping.TMDBID != nil {
+		return episodeSource{kind: "movie", id: id, season: -1}, nil
+	}
+	return episodeSource{}, fmt.Errorf("invalid episode source: %+v", mapping)
+}
 
-	logger.Info("提供虚拟季度: TMDB ID=%d, 季号=%d", tmdbID, seasonNumber)
-
-	rawEpisodesData := []map[string]any{}
+func (s *TVService) fetchAndMergeLogicSeasonEpisodes(ctx context.Context, tmdbID, seasonNumber int, params url.Values, logicSeries *model.LogicSeries) (*model.Season, error) {
+	logicSeason := logicSeries.SeasonInfo(seasonNumber)
+	if logicSeason == nil {
+		return nil, nil
+	}
+	sources := make(map[episodeSource]map[int]model.Episode)
+	for _, mapping := range logicSeason.EpisodesMap {
+		source, err := mappingSource(tmdbID, mapping)
+		if err != nil {
+			return nil, err
+		}
+		sources[source] = nil
+	}
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-
-	for _, episodeMap := range logicSeasonInfo.UniqueEntry() {
+	var failures []error
+	sourceList := make([]episodeSource, 0, len(sources))
+	for source := range sources {
+		sourceList = append(sourceList, source)
+	}
+	for _, source := range sourceList {
 		wg.Add(1)
-		if episodeMap.Type == "tv" {
-			go func(orgSeasonNum int) {
-				defer wg.Done()
-				upstreamSeasonEpisodes, upstreamErr := s.upstream.GetSeasonDetail(ctx, tmdbID, orgSeasonNum, params)
-				if upstreamErr != nil {
-					logger.Warn("获取上游季数据失败: 原始季号=%d, 错误=%v", orgSeasonNum, upstreamErr)
-					return
-				}
-				if upstreamSeasonEpisodes != nil {
-					if episodes, ok := upstreamSeasonEpisodes["episodes"].([]any); ok {
-						mu.Lock()
-						for _, episodeData := range episodes {
-							if episodeMap, ok := episodeData.(map[string]any); ok {
-								rawEpisodesData = append(rawEpisodesData, episodeMap)
-							}
-						}
-						mu.Unlock()
-					}
-				}
-			}(*episodeMap.SeasonNumber)
-		} else {
-			go func(em *model.EpisodeMap) {
-				defer wg.Done()
-				if em.TMDBID == nil {
-					logger.Error("fetchAndMergeLogicSeasonEpisodes: episodeMap.TMDBID 对于类型 '%s' 为 nil. 原始映射: %+v. 跳过电影获取。", em.Type, em)
-					return
-				}
-				movieID := *em.TMDBID
-				upstreamMovie, upstreamErr := s.upstream.GetMovieDetail(ctx, movieID, params)
-				if upstreamErr != nil {
-					logger.Warn("获取上游电影数据失败: MovieID=%d, 错误=%v", movieID, upstreamErr)
-					return
-				}
-				if upstreamMovie != nil {
-					mu.Lock()
-					rawEpisodesData = append(rawEpisodesData, upstreamMovie)
-				}
-				mu.Unlock()
-			}(episodeMap)
-		}
+		go func(source episodeSource) {
+			defer wg.Done()
+			episodes, err := s.fetchSourceEpisodes(ctx, source, params)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				failures = append(failures, err)
+			} else {
+				sources[source] = episodes
+			}
+		}(source)
 	}
 	wg.Wait()
-
-	finalEpisodes := []model.Episode{}
-	revMap := logicSeasonInfo.OrgMap()
-
-	for _, rawEpisode := range rawEpisodesData {
-		if len(finalEpisodes) >= len(revMap) {
-			break
+	if len(failures) > 0 {
+		return nil, errors.Join(failures...)
+	}
+	finalEpisodes := make([]model.Episode, 0, len(logicSeason.EpisodesMap))
+	for order, mapping := range logicSeason.EpisodesMap {
+		source, _ := mappingSource(tmdbID, mapping)
+		episode, found := sources[source][mapping.EpisodeNum()]
+		if !found {
+			return nil, fmt.Errorf("missing mapped episode: source=%+v episode=%d", source, mapping.EpisodeNum())
 		}
+		episode.SeasonNumber, episode.EpisodeNumber = seasonNumber, order
+		finalEpisodes = append(finalEpisodes, episode)
+	}
+	sort.Slice(finalEpisodes, func(i, j int) bool { return finalEpisodes[i].EpisodeNumber < finalEpisodes[j].EpisodeNumber })
+	return &model.Season{
+		AirDate: logicSeason.AirDate, Episodes: finalEpisodes, EpisodeCount: logicSeason.EpisodeCount(),
+		Name: logicSeason.Name, Overview: logicSeason.Overview, ID: tmdbID*1000 + seasonNumber,
+		PosterPath: logicSeason.PosterPath, SeasonNumber: seasonNumber,
+	}, nil
+}
+
+func (s *TVService) fetchSourceEpisodes(ctx context.Context, source episodeSource, params url.Values) (map[int]model.Episode, error) {
+	var data map[string]any
+	var err *model.ServiceError
+	if source.kind == "tv" {
+		data, err = s.upstream.GetSeasonDetail(ctx, source.id, source.season, params)
+	} else {
+		data, err = s.upstream.GetMovieDetail(ctx, source.id, params)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, fmt.Errorf("missing source data: %+v", source)
+	}
+	episodes := make(map[int]model.Episode)
+	if source.kind == "movie" {
 		var episode model.Episode
-		if err := episode.Decode(rawEpisode); err != nil {
-			logger.Error("解码原始剧集数据到 model.Episode 失败: %v", err)
+		if err := episode.Decode(data); err != nil {
+			return nil, err
 		}
-		if intPair, ok := revMap[episode.MappingKey()]; ok {
-			episode.SeasonNumber = seasonNumber
-			episode.EpisodeNumber = intPair.Episode
-			finalEpisodes = append(finalEpisodes, episode)
+		episodes[source.id] = episode
+	} else {
+		if data["episodes"] == nil {
+			return nil, fmt.Errorf("missing source episodes: %+v", source)
+		}
+		var season model.Season
+		if err := season.Decode(data); err != nil {
+			return nil, err
+		}
+		for _, episode := range season.Episodes {
+			episodes[episode.EpisodeNumber] = episode
 		}
 	}
-
-	sort.Slice(finalEpisodes, func(i, j int) bool {
-		return finalEpisodes[i].EpisodeNumber < finalEpisodes[j].EpisodeNumber
-	})
-
-	return &model.Season{
-		AirDate:      logicSeasonInfo.AirDate,
-		Episodes:     finalEpisodes,
-		Name:         logicSeasonInfo.Name,
-		Overview:     logicSeasonInfo.Overview,
-		ID:           tmdbID*1000 + seasonNumber,
-		PosterPath:   logicSeasonInfo.PosterPath,
-		SeasonNumber: seasonNumber,
-	}, nil
+	return episodes, nil
 }
 
 // 从上游 TMDb 获取季详情
@@ -264,19 +279,17 @@ func (s *TVService) getUpstreamSeasonDetail(ctx context.Context, tmdbID, seasonN
 
 // 获取剧集详情，并应用自定义逻辑（如果可用）
 func (s *TVService) GetEpisodeDetail(ctx context.Context, tmdbID, seasonNumber, episodeNumber int, params url.Values) (*model.Episode, *model.ServiceError) {
-	err := s.ensureLogicLoaded(ctx, tmdbID, params)
+	logicSeries, err := s.ensureLogicLoaded(ctx, tmdbID, params)
 	if err != nil {
 		logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
 	}
 
-	// 尝试从缓存中获取剧集逻辑
-	logicSeries, _ := s.splitter.CachedLogicSeries(tmdbID)
 	if logicSeries != nil {
 
 		// 尝试获取并应用逻辑剧集信息
 		logicEpisode, serviceErr := s.fetchAndApplyLogicEpisodeDetail(ctx, tmdbID, seasonNumber, episodeNumber, params, logicSeries)
 		if serviceErr != nil {
-			logger.Warn("获取并应用逻辑剧集详情失败: TMDB ID=%d, 季号=%d, 剧集号=%d, 错误=%v", tmdbID, seasonNumber, episodeNumber, serviceErr)
+			return nil, serviceErr
 		}
 		if logicEpisode != nil {
 			return logicEpisode, nil
@@ -298,7 +311,11 @@ func (s *TVService) fetchAndApplyLogicEpisodeDetail(ctx context.Context, tmdbID 
 				logger.Info("虚拟单集: TMDB ID=%d, 季号=%d, 剧集号=%d, 重定向至电影: TMDB ID=%d", tmdbID, seasonNumber, episodeNumber, *episodeMapping.TMDBID)
 			}
 
-			upstreamEpisode, err := s.getUpstreamEpisodeDetail(ctx, tmdbID, episodeMapping.SeasonNum(), episodeMapping.EpisodeNum(), params)
+			sourceID := tmdbID
+			if episodeMapping.TMDBID != nil {
+				sourceID = *episodeMapping.TMDBID
+			}
+			upstreamEpisode, err := s.getUpstreamEpisodeDetail(ctx, sourceID, episodeMapping.SeasonNum(), episodeMapping.EpisodeNum(), params)
 			if err != nil {
 				return nil, err
 			}
