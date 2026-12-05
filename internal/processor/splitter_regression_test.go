@@ -2,12 +2,19 @@ package processor
 
 import (
 	"context"
+	"curetmdbanime/internal/references"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/model"
@@ -90,4 +97,124 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 	require.Equal(t, 99, *logic.Seasons[1].EpisodesMap[1].TMDBID)
 	require.Len(t, logic.Seasons[2].EpisodesMap, 2)
 	require.Equal(t, 2, logic.Seasons[2].EpisodesMap[2].EpisodeNum())
+}
+
+func configureSplitterReference(t *testing.T, ss *SeasonSplitter, data string) {
+	t.Helper()
+	config.AppSettings.CureSource = ""
+	config.AppSettings.DataDir = t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(config.AppSettings.DataDir, "curetmdb.json"), []byte(data), 0600))
+	ss.cureTMDb = references.NewCureTMDb()
+}
+
+func originalTestShow() map[string]any {
+	return map[string]any{"id": 7, "name": "test", "original_name": "test", "vote_average": 8.0, "number_of_seasons": 1, "seasons": []any{map[string]any{"season_number": 1, "episode_count": 10, "air_date": "2024-01-01"}}}
+}
+
+func TestGetLogicSeriesSingleflightCancellation(t *testing.T) {
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rawTestSeason(1, 10))
+	})
+	configureSplitterReference(t, ss, `{"7":{"seasons":[{"season_number":1,"episode_count":8}]}}`)
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstDone := make(chan *model.ServiceError, 1)
+	go func() { _, err := ss.GetLogicSeries(firstCtx, 7, originalTestShow(), url.Values{}); firstDone <- err }()
+	<-started
+	var wg sync.WaitGroup
+	results := make(chan *model.LogicSeries, 24)
+	errs := make(chan *model.ServiceError, 24)
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			logic, err := ss.GetLogicSeries(context.Background(), 7, originalTestShow(), url.Values{})
+			results <- logic
+			errs <- err
+		}()
+	}
+	cancelFirst()
+	select {
+	case err := <-firstDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("first caller did not cancel independently")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := ss.GetLogicSeries(cancelled, 7, originalTestShow(), nil)
+	require.ErrorIs(t, err, context.Canceled)
+	close(release)
+	wg.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		require.Nil(t, err)
+	}
+	var first *model.LogicSeries
+	for logic := range results {
+		require.NotNil(t, logic)
+		if first == nil {
+			first = logic
+		}
+		require.Same(t, first, logic)
+	}
+	require.EqualValues(t, 1, calls.Load())
+}
+
+type deadlineTransport struct {
+	base     http.RoundTripper
+	deadline chan time.Duration
+}
+
+func (d deadlineTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	deadline, ok := r.Context().Deadline()
+	if !ok {
+		return nil, errors.New("build has no deadline")
+	}
+	d.deadline <- time.Until(deadline)
+	return d.base.RoundTrip(r)
+}
+
+func TestGetLogicSeriesDetachedBoundedContext(t *testing.T) {
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(rawTestSeason(1, 10)) })
+	configureSplitterReference(t, ss, `{"7":{"seasons":[{"season_number":1,"episode_count":8}]}}`)
+	durations := make(chan time.Duration, 1)
+	ss.upstreamTMDB.httpClient.Transport = deadlineTransport{base: ss.upstreamTMDB.httpClient.Transport, deadline: durations}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	logic, err := ss.GetLogicSeries(ctx, 7, originalTestShow(), url.Values{})
+	require.Nil(t, err)
+	require.NotNil(t, logic)
+	duration := <-durations
+	require.Greater(t, duration, 29*time.Second)
+	require.LessOrEqual(t, duration, 30*time.Second)
+}
+
+func TestGetLogicSeriesDirectConstructionConcurrentInit(t *testing.T) {
+	ss := &SeasonSplitter{}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := ss.GetLogicSeries(context.Background(), 7, nil, nil)
+			if err != nil {
+				t.Error(err)
+			}
+			if ss.GetLogicCache() == nil {
+				t.Error("cache was not initialized")
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -22,7 +22,8 @@ import (
 
 // 逻辑缓存默认过期时间
 const (
-	logicCacheTTL = 5 * time.Hour
+	logicCacheTTL     = 5 * time.Hour
+	logicBuildTimeout = 30 * time.Second
 )
 
 var (
@@ -51,6 +52,16 @@ type SeasonSplitter struct {
 	tvdbAPI      *references.TVDBClient
 	upstreamTMDB *UpstreamTMDB
 	logicCache   *cache.Cache
+	buildMu      sync.Mutex
+	builds       map[int]*logicBuild
+}
+
+// 构建由分季器持有，不属于首个调用方。关闭 done 通道后，
+// 不可变结果对所有等待者可见，各调用方可以独立取消等待。
+type logicBuild struct {
+	done  chan struct{}
+	logic *model.LogicSeries
+	err   *model.ServiceError
 }
 
 // 结构，去重时追踪剧集信息及其在可修改结构中的引用
@@ -88,30 +99,71 @@ func (ae augmentedEpisode) isBetterContentThan(other augmentedEpisode) bool {
 
 // 获取内部逻辑缓存实例
 func (ss *SeasonSplitter) GetLogicCache() *cache.Cache {
+	ss.buildMu.Lock()
+	defer ss.buildMu.Unlock()
+	ss.initLogicCacheLocked()
 	return ss.logicCache
 }
 
-// 获取 LogicSeries (支持缓存)
-func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*model.LogicSeries, *model.ServiceError) {
-	cacheKey := fmt.Sprintf("logic_series_%d", tmdbID)
+func (ss *SeasonSplitter) initLogicCacheLocked() {
+	if ss.logicCache == nil {
+		ss.logicCache = cache.New(logicCacheTTL, 10*time.Minute)
+	}
+	if ss.builds == nil {
+		ss.builds = make(map[int]*logicBuild)
+	}
+}
 
+// GetLogicSeries 按 ID 合并构建；调用方只控制自己的等待，
+// 共享任务保留请求上下文值，并使用独立且有上限的执行时间。
+func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*model.LogicSeries, *model.ServiceError) {
+	if err := ctx.Err(); err != nil {
+		return nil, model.NewServiceError(http.StatusRequestTimeout, "等待剧集逻辑取消", err)
+	}
+	cacheKey := fmt.Sprintf("logic_series_%d", tmdbID)
+	ss.buildMu.Lock()
+	ss.initLogicCacheLocked()
 	if cachedLogic, found := ss.logicCache.Get(cacheKey); found {
 		if logic, ok := cachedLogic.(*model.LogicSeries); ok {
-			logger.Debug("缓存命中: cacheKey=%s", cacheKey)
+			ss.buildMu.Unlock()
 			return logic, nil
 		}
 	}
-
-	logger.Debug("剧集逻辑缓存未命中: tmdbID=%d cacheKey=%s", tmdbID, cacheKey)
-	logic, err := ss.processTV(ctx, tmdbID, originalInfo, params)
-	if err != nil {
-		return nil, model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
+	build := ss.builds[tmdbID]
+	if build == nil {
+		build = &logicBuild{done: make(chan struct{})}
+		ss.builds[tmdbID] = build
+		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logicBuildTimeout)
+		buildParams := make(url.Values, len(params))
+		for key, values := range params {
+			buildParams[key] = slices.Clone(values)
+		}
+		go func() {
+			defer cancel()
+			logger.Debug("开始共享分季构建: tmdbID=%d, 构建超时=%s", tmdbID, logicBuildTimeout)
+			logic, err := ss.processTV(buildCtx, tmdbID, originalInfo, buildParams)
+			ss.buildMu.Lock()
+			defer ss.buildMu.Unlock()
+			build.logic = logic
+			if err != nil {
+				build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
+			} else if logic != nil {
+				ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
+			}
+			delete(ss.builds, tmdbID)
+			close(build.done)
+		}()
+	} else {
+		logger.Debug("复用进行中的分季构建: tmdbID=%d", tmdbID)
 	}
-	if logic != nil {
-		ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
-		logger.Debug("LogicSeries 已缓存: cacheKey=%s", cacheKey)
+	ss.buildMu.Unlock()
+	select {
+	case <-ctx.Done():
+		logger.Debug("调用方取消等待，共享构建继续: tmdbID=%d", tmdbID)
+		return nil, model.NewServiceError(http.StatusRequestTimeout, "等待剧集逻辑取消", ctx.Err())
+	case <-build.done:
+		return build.logic, build.err
 	}
-	return logic, nil
 }
 
 // 从 CureTMDb 获取剧集信息
