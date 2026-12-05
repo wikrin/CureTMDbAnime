@@ -53,7 +53,7 @@ func NewTVDBClient() *TVDBClient {
 	}
 
 	return &TVDBClient{
-		apiClient: net.NewAPIClient(net.ClientOptions{UseProxy: true}),
+		apiClient: net.NewAPIClient(net.ClientOptions{UseProxy: true, MetadataSource: net.MetadataSourceTVDB}),
 		baseURL:   baseURL,
 		apiKey:    apiKey,
 		cache:     cache.New(TVDBCacheTTL, 10*time.Minute),
@@ -75,7 +75,11 @@ func (t *TVDBClient) GetSeriesEpisodes(ctx context.Context, tvdbID int) (*model.
 
 	entry, err := t.fetchSeriesEntry(ctx, tvdbID)
 	if err != nil {
-		logger.Error("%d 查询失败: %v", tvdbID, err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("%d 查询失败: %v", tvdbID, err)
+		} else {
+			logger.Error("%d 查询失败: %v", tvdbID, err)
+		}
 		return nil, err
 	}
 	if entry != nil {
@@ -313,7 +317,11 @@ func (t *TVDBClient) doJSON(ctx context.Context, method, endpoint string, body a
 		return err
 	}
 	if err := json.Unmarshal(bodyBytes, result); err != nil {
-		logger.Error("TVDB 响应 JSON 解码失败，方法: %s, 端点: %s: %v", method, endpoint, err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("TVDB 响应 JSON 解码失败，方法: %s, 端点: %s: %v", method, endpoint, err)
+		} else {
+			logger.Error("TVDB 响应 JSON 解码失败，方法: %s, 端点: %s: %v", method, endpoint, err)
+		}
 		return fmt.Errorf("TVDB 响应解码失败: %w", err)
 	}
 	return nil
@@ -330,12 +338,20 @@ func (t *TVDBClient) getToken(ctx context.Context) (string, error) {
 	body := map[string]string{"apikey": t.apiKey}
 	responseBody, err := t.apiClient.DoRequest(ctx, http.MethodPost, t.baseURL, "/login", body, nil, nil)
 	if err != nil {
-		logger.Error("TVDB 登录请求失败: %v", err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("TVDB 登录请求失败: %v", err)
+		} else {
+			logger.Error("TVDB 登录请求失败: %v", err)
+		}
 		return "", fmt.Errorf("TVDB 登录失败: %w", err)
 	}
 	response := make(map[string]any)
 	if err := json.Unmarshal(responseBody, &response); err != nil {
-		logger.Error("TVDB 登录响应 JSON 解码失败: %v", err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("TVDB 登录响应 JSON 解码失败: %v", err)
+		} else {
+			logger.Error("TVDB 登录响应 JSON 解码失败: %v", err)
+		}
 		return "", fmt.Errorf("TVDB 登录响应解码失败: %w", err)
 	}
 	data, ok := response["data"].(map[string]any)

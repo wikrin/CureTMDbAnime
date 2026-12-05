@@ -20,6 +20,7 @@ import (
 // 用于控制共享 HTTP 客户端的行为
 // 这些参数让上游请求的连接复用和超时策略
 type ClientOptions struct {
+	MetadataSource      MetadataSource
 	UseProxy            bool
 	Timeout             time.Duration
 	MaxIdleConns        int
@@ -35,17 +36,28 @@ var (
 
 // 按代理策略返回共享的 HTTP 客户端
 func GetHTTPClient(opts ClientOptions) *http.Client {
+	source := opts.MetadataSource
+	opts.MetadataSource = ""
 	if opts.UseProxy {
 		proxiedClientOnce.Do(func() {
 			proxiedHTTPClient = NewHTTPClient(opts)
 		})
-		return proxiedHTTPClient
+		return metadataHTTPClient(proxiedHTTPClient, source)
 	}
 
 	directClientOnce.Do(func() {
 		directHTTPClient = NewHTTPClient(opts)
 	})
-	return directHTTPClient
+	return metadataHTTPClient(directHTTPClient, source)
+}
+
+func metadataHTTPClient(client *http.Client, source MetadataSource) *http.Client {
+	if source == "" {
+		return client
+	}
+	copy := *client
+	copy.Transport = &metadataTransport{base: client.Transport, source: source}
+	return &copy
 }
 
 // 创建一个新的 HTTP 客户端
@@ -73,16 +85,20 @@ func NewHTTPClient(opts ClientOptions) *http.Client {
 	if opts.UseProxy && config.AppSettings.Proxy != "" {
 		proxyURL, err := url.Parse(config.AppSettings.Proxy)
 		if err != nil {
-			logger.Error("解析代理 URL 失败: %v", err)
+			if IsMetadataBusy(err) {
+				logger.Debug("解析代理 URL 失败: %v", err)
+			} else {
+				logger.Error("解析代理 URL 失败: %v", err)
+			}
 		} else {
 			transport.Proxy = http.ProxyURL(proxyURL)
 		}
 	}
 
-	return &http.Client{
+	return metadataHTTPClient(&http.Client{
 		Transport: transport,
 		Timeout:   opts.Timeout,
-	}
+	}, opts.MetadataSource)
 }
 
 // 使用指定 HTTP 客户端发送原始 HTTP 请求
@@ -185,7 +201,11 @@ func (c *APIClient) DoRequest(ctx context.Context, method, baseURL, endpoint str
 	if body != nil {
 		jsonBody, err := json.Marshal(body)
 		if err != nil {
-			logger.Error("JSON 请求体编码失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+			if IsMetadataBusy(err) {
+				logger.Debug("JSON 请求体编码失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+			} else {
+				logger.Error("JSON 请求体编码失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+			}
 			return nil, fmt.Errorf("JSON 请求体编码失败: %w", err)
 		}
 		reqBody = jsonBody
@@ -201,7 +221,11 @@ func (c *APIClient) DoRequest(ctx context.Context, method, baseURL, endpoint str
 
 	resp, err := Request(ctx, c.httpClient, method, reqURL, headers, reqBody)
 	if err != nil {
-		logger.Error("API 请求失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+		if IsMetadataBusy(err) {
+			logger.Debug("API 请求失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+		} else {
+			logger.Error("API 请求失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+		}
 		return nil, fmt.Errorf("API 请求失败: %w", err)
 	}
 	if resp == nil {
@@ -227,7 +251,11 @@ func (c *APIClient) DoRequest(ctx context.Context, method, baseURL, endpoint str
 
 	bodyBytes, err := ReadResponseBody(resp)
 	if err != nil {
-		logger.Error("读取响应体失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+		if IsMetadataBusy(err) {
+			logger.Debug("读取响应体失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+		} else {
+			logger.Error("读取响应体失败: %v, 方法: %s, URL: %s", err, method, reqURL)
+		}
 		return nil, fmt.Errorf("读取响应体失败: %w", err)
 	}
 
@@ -247,7 +275,11 @@ func (c *APIClient) DoRequest(ctx context.Context, method, baseURL, endpoint str
 func UnmarshalResponse[T any](bodyBytes []byte) (T, error) {
 	var typedResult T
 	if err := json.Unmarshal(bodyBytes, &typedResult); err != nil {
-		logger.Error("JSON 响应体解码失败，响应内容: %s，错误: %v", bodyBytes, err)
+		if IsMetadataBusy(err) {
+			logger.Debug("JSON 响应体解码失败，响应内容: %s，错误: %v", bodyBytes, err)
+		} else {
+			logger.Error("JSON 响应体解码失败，响应内容: %s，错误: %v", bodyBytes, err)
+		}
 		var zero T
 		return zero, fmt.Errorf("JSON 响应体解码失败: %w", err)
 	}

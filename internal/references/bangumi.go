@@ -2,6 +2,7 @@ package references
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -171,7 +172,7 @@ type BangumiAPIClient struct {
 // 创建一个新的 BangumiAPIClient 实例
 func NewBangumiAPIClient() *BangumiAPIClient {
 	return &BangumiAPIClient{
-		apiClient: net.NewAPIClient(net.ClientOptions{UseProxy: config.AppSettings.BangumiUseProxy}),
+		apiClient: net.NewAPIClient(net.ClientOptions{UseProxy: config.AppSettings.BangumiUseProxy, MetadataSource: net.MetadataSourceBangumi}),
 		cache:     cache.New(BangumiCacheTTL, BangumiCacheCleanupInterval),
 		baseURL:   normalizeBangumiAPIBaseURL(config.AppSettings.BangumiAPIURL),
 		urls: map[string]string{
@@ -246,7 +247,11 @@ func (b *BangumiAPIClient) Search(ctx context.Context, title string, airDate *st
 
 	parsedAirDate, err := time.Parse(DateFormat, *airDate)
 	if err != nil {
-		logger.Error("解析播出日期 %s 错误: %v", *airDate, err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("解析播出日期 %s 错误: %v", *airDate, err)
+		} else {
+			logger.Error("解析播出日期 %s 错误: %v", *airDate, err)
+		}
 		return nil, fmt.Errorf("搜索: 解析播出日期 '%s' 失败: %w", *airDate, err)
 	}
 
@@ -267,7 +272,11 @@ func (b *BangumiAPIClient) Search(ctx context.Context, title string, airDate *st
 
 	resp, err := b.invoke(ctx, http.MethodPost, b.urls["search"], jsonBody, nil)
 	if err != nil {
-		logger.Error("Bangumi API 请求错误: %v", err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("Bangumi API 请求错误: %v", err)
+		} else {
+			logger.Error("Bangumi API 请求错误: %v", err)
+		}
 		return nil, fmt.Errorf("搜索: 调用 Bangumi API 搜索 '%s' 失败: %w", title, err)
 	}
 
@@ -384,13 +393,21 @@ func (b *BangumiAPIClient) Episodes(ctx context.Context, bid int) ([]map[string]
 	return results, nil
 }
 
+func metadataLookupAborted(err error) bool {
+	return net.IsMetadataBusy(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
 // 递归获取所有续集条目 ID
 func (b *BangumiAPIClient) GetAllSequels(ctx context.Context, bid int) ([]int, error) {
 	result := make(map[int]struct{})
 	var sequence []int
+	var lookupErr error
 
 	var recursiveFetch func(currentBID int)
 	recursiveFetch = func(currentBID int) {
+		if lookupErr != nil {
+			return
+		}
 		if _, exists := result[currentBID]; exists {
 			return
 		}
@@ -399,7 +416,14 @@ func (b *BangumiAPIClient) GetAllSequels(ctx context.Context, bid int) ([]int, e
 
 		related, err := b.Subjects(ctx, currentBID)
 		if err != nil {
-			logger.Error("错误=%v", err)
+			if metadataLookupAborted(err) {
+				lookupErr = err
+			}
+			if net.IsMetadataBusy(err) {
+				logger.Debug("错误=%v", err)
+			} else {
+				logger.Error("错误=%v", err)
+			}
 			return
 		}
 		if related == nil {
@@ -416,6 +440,9 @@ func (b *BangumiAPIClient) GetAllSequels(ctx context.Context, bid int) ([]int, e
 
 	recursiveFetch(bid)
 	logger.Info("Bangumi ID %d 续集条目: %d", bid, sequence)
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
 	return sequence, nil
 }
 
@@ -450,7 +477,14 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 	for _, sid := range sids {
 		detail, err := b.Detail(ctx, sid)
 		if err != nil {
-			logger.Error("获取 Bangumi ID %d 的详情时出错: 错误=%v", sid, err)
+			if metadataLookupAborted(err) {
+				return nil, err
+			}
+			if net.IsMetadataBusy(err) {
+				logger.Debug("获取 Bangumi ID %d 的详情时出错: 错误=%v", sid, err)
+			} else {
+				logger.Error("获取 Bangumi ID %d 的详情时出错: 错误=%v", sid, err)
+			}
 			continue
 		} else if detail == nil {
 			logger.Warn("Bangumi ID %d 详情为空", sid)
@@ -493,7 +527,14 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 		} else {
 			isSortEqualEp, err := b.IsFirstEpisodeSequential(ctx, sid)
 			if err != nil {
-				logger.Error("错误=%v", err)
+				if metadataLookupAborted(err) {
+					return nil, err
+				}
+				if net.IsMetadataBusy(err) {
+					logger.Debug("错误=%v", err)
+				} else {
+					logger.Error("错误=%v", err)
+				}
 				bgmSeasons[num].EpisodeCount += eps
 				bgmSeasons[num].EpisodeCountEstimated = bgmSeasons[num].EpisodeCountEstimated || estimated
 				continue

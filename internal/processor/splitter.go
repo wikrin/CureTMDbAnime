@@ -18,6 +18,7 @@ import (
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/logger"
 	"curetmdbanime/internal/model"
+	"curetmdbanime/internal/net"
 	"curetmdbanime/internal/references"
 )
 
@@ -212,9 +213,17 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 				outcome = "失败"
 				if build.logic != nil {
 					_, expires, _ := ss.lastGoodCache.GetWithExpiration(cacheKey)
-					logger.Warn("分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
+					if net.IsMetadataBusy(err) {
+						logger.WarnThrottled("分季备用映射", 30*time.Second, "分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
+					} else {
+						logger.Warn("分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
+					}
 				} else {
-					logger.Warn("分季构建失败，保留原始结构且不缓存失败结果: tmdbID=%d, 原因=%v", tmdbID, err)
+					if net.IsMetadataBusy(err) {
+						logger.WarnThrottled("分季构建失败", 30*time.Second, "分季构建失败，保留原始结构且不缓存失败结果: tmdbID=%d, 原因=%v", tmdbID, err)
+					} else {
+						logger.Warn("分季构建失败，保留原始结构且不缓存失败结果: tmdbID=%d, 原因=%v", tmdbID, err)
+					}
 				}
 			} else if logic != nil {
 				outcome = "已修正"
@@ -236,6 +245,10 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 	case <-build.done:
 		return build.logic, build.err
 	}
+}
+
+func metadataBuildAborted(err error) bool {
+	return net.IsMetadataBusy(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // 从 CureTMDb 获取剧集信息
@@ -276,7 +289,11 @@ func (ss *SeasonSplitter) handleTwoSeasonsCheck(ctx context.Context, tvShow mode
 
 	bangumiItems, err := ss.bangumiAPI.Search(ctx, *tvShow.OriginalName, airDate)
 	if err != nil {
-		logger.Error("Bangumi API 搜索 seasonCount=2 失败: %v", err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("Bangumi API 搜索 seasonCount=2 失败: %v", err)
+		} else {
+			logger.Error("Bangumi API 搜索 seasonCount=2 失败: %v", err)
+		}
 		return false, err
 	}
 
@@ -309,7 +326,11 @@ func (ss *SeasonSplitter) handleTwoSeasonsCheck(ctx context.Context, tvShow mode
 
 	isSequential, err := ss.bangumiAPI.IsFirstEpisodeSequential(ctx, int(idVal))
 	if err != nil {
-		logger.Error("Bangumi API GetSortAndEp 失败: %v", err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("Bangumi API GetSortAndEp 失败: %v", err)
+		} else {
+			logger.Error("Bangumi API GetSortAndEp 失败: %v", err)
+		}
 		return false, err
 	}
 
@@ -325,7 +346,11 @@ func (ss *SeasonSplitter) performGeneralBangumiSearch(ctx context.Context, tvSho
 
 	bangumiItems, err := ss.bangumiAPI.Search(ctx, *tvShow.OriginalName, airDateStr)
 	if err != nil {
-		logger.Error("Bangumi API 通用搜索季信息 (seasonCount < 3) 失败: %v", err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("Bangumi API 通用搜索季信息 (seasonCount < 3) 失败: %v", err)
+		} else {
+			logger.Error("Bangumi API 通用搜索季信息 (seasonCount < 3) 失败: %v", err)
+		}
 		return nil, err
 	}
 
@@ -344,6 +369,9 @@ func (ss *SeasonSplitter) performGeneralBangumiSearch(ctx context.Context, tvSho
 // 按固定的 CureTMDb 和用户配置顺序获取剧集信息
 func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tvShow model.TVShow) (seriesEntry *model.SeriesEntry, err error) {
 	seriesEntry, err = ss.fetchCureTMDbEntry(ctx, tvShow)
+	if metadataBuildAborted(err) {
+		return nil, err
+	}
 	if seriesEntry != nil && err == nil {
 		logger.Info("分季依据选中: tmdbID=%d, 依据=curetmdb", tvShow.ID)
 		return seriesEntry, err
@@ -376,6 +404,9 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 			if seasonCount == 2 {
 				shouldSkip, checkErr := ss.handleTwoSeasonsCheck(ctx, tvShow)
 				if checkErr != nil {
+					if metadataBuildAborted(checkErr) {
+						return nil, checkErr
+					}
 					failures = append(failures, checkErr)
 					logger.Warn("分季依据 bangumi 2季特殊检查失败，继续通用查询: %v", checkErr)
 				} else if shouldSkip {
@@ -389,6 +420,9 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 			}
 		}
 		if err != nil {
+			if metadataBuildAborted(err) {
+				return nil, err
+			}
 			failures = append(failures, err)
 			logger.Warn("分季依据 %s 获取信息失败: %v", referenceName, err)
 			continue
@@ -413,6 +447,10 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 		return nil, nil
 	}
 
+	buildCtx, cancel := context.WithTimeout(ctx, logicBuildTimeout)
+	defer cancel()
+	ctx = net.WithMetadataBudget(buildCtx)
+
 	// 将原始数据转换为 model.TVShow
 	var tvShow model.TVShow
 	if err := tvShow.Decode(originalInfo); err != nil {
@@ -420,8 +458,15 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 	}
 
 	seriesEntry, err := ss.fetchSeriesEntriesSequentially(ctx, tvShow)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
-		logger.Error("获取剧集信息失败: %v", err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("获取剧集信息失败: %v", err)
+		} else {
+			logger.Error("获取剧集信息失败: %v", err)
+		}
 		return nil, err
 	}
 	if seriesEntry == nil {
@@ -460,7 +505,11 @@ func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbI
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				logger.Warn("分季构建数据不完整，放弃本次映射: tmdbID=%d, 原始季=%d, 原因=%v", tmdbID, number, err)
+				if net.IsMetadataBusy(err) {
+					logger.Debug("分季构建因本地配额繁忙中止: tmdbID=%d, 原始季=%d", tmdbID, number)
+				} else {
+					logger.Warn("分季构建数据不完整，放弃本次映射: tmdbID=%d, 原始季=%d, 原因=%v", tmdbID, number, err)
+				}
 				failures = append(failures, fmt.Errorf("season %d: %w", number, err))
 			} else if season == nil || getEpisodesAsMapSlice(season["episodes"]) == nil {
 				logger.Warn("分季构建数据不完整，放弃本次映射: tmdbID=%d, 原始季=%d, 原因=季度详情缺少剧集数据", tmdbID, number)
@@ -601,12 +650,15 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	}
 	seasonNames := series.SeasonNames()
 	for _, number := range seasonNumbers {
-		airDate, posterPath := ss.getFirstEpisodeMetadata(ctx, rawEpLookup, mapping[number], params)
+		airDate, posterPath, err := ss.getFirstEpisodeMetadata(ctx, rawEpLookup, mapping[number], params)
+		if err != nil {
+			return nil, err
+		}
 		name := seasonNames[number]
 		logicSeries.AddSeason(&name, &airDate, number, mapping[number], map[string]any{"poster_path": posterPath})
 	}
 
-	return logicSeries, nil
+	return logicSeries, ctx.Err()
 }
 
 // 计算集完整性评分
@@ -803,9 +855,9 @@ func (ss *SeasonSplitter) flattenAndSortEpisodes(rawSeasons []map[string]any) ([
 }
 
 func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, rawEpLookup map[string]map[string]any,
-	epMap map[int]*model.EpisodeMap, params url.Values) (airDate string, posterPath *string) {
+	epMap map[int]*model.EpisodeMap, params url.Values) (airDate string, posterPath *string, err error) {
 	if len(epMap) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 
 	// 获取 map 的所有键
@@ -815,7 +867,7 @@ func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, rawEpLook
 	}
 	minKey := slices.Min(keys)
 	if minKey == -1 {
-		return "", nil
+		return "", nil, nil
 	}
 
 	firstEpMap := epMap[minKey]
@@ -827,23 +879,21 @@ func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, rawEpLook
 	}
 
 	// 处理剧集类型
-	return ss.getEpisodeMetadata(rawEpLookup, firstEpMap)
+	airDate, posterPath = ss.getEpisodeMetadata(rawEpLookup, firstEpMap)
+	return airDate, posterPath, nil
 }
 
 // 获取电影类型的元数据
-func (ss *SeasonSplitter) getMovieMetadata(ctx context.Context, tmdbID int, params url.Values) (airDate string, posterPath *string) {
-	upstreamMovie, err := ss.upstreamTMDB.GetMovieDetail(ctx, tmdbID, params)
-	if err != nil {
-		logger.Error("[ERROR] 获取电影详情失败: %v", err)
-		return "", nil
+func (ss *SeasonSplitter) getMovieMetadata(ctx context.Context, tmdbID int, params url.Values) (airDate string, posterPath *string, err error) {
+	upstreamMovie, serviceErr := ss.upstreamTMDB.GetMovieDetail(ctx, tmdbID, params)
+	if serviceErr != nil {
+		return "", nil, serviceErr
 	}
-
-	if upstreamMovie != nil {
-		return collection.GetString(upstreamMovie, "air_date"),
-			collection.GetStringPtr(upstreamMovie, "still_path")
+	if upstreamMovie == nil {
+		return "", nil, fmt.Errorf("movie %d: missing metadata", tmdbID)
 	}
-
-	return "", nil
+	return collection.GetString(upstreamMovie, "air_date"),
+		collection.GetStringPtr(upstreamMovie, "still_path"), nil
 }
 
 // 获取剧集类型的元数据

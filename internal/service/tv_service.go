@@ -12,6 +12,7 @@ import (
 	"curetmdbanime/internal/collection"
 	"curetmdbanime/internal/logger"
 	"curetmdbanime/internal/model"
+	"curetmdbanime/internal/net"
 	"curetmdbanime/internal/processor"
 )
 
@@ -60,7 +61,11 @@ func (s *TVService) GetTVDetail(ctx context.Context, tmdbID int, params url.Valu
 	// 尝试获取自定义剧集逻辑
 	logicSeriesData, err := s.splitter.GetLogicSeries(ctx, tmdbID, originalTVShowData, params)
 	if err != nil {
-		logger.Warn("获取剧集逻辑失败: TMDB ID=%d, 错误=%v", tmdbID, err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("获取剧集逻辑因本地配额繁忙中止: tmdbID=%d", tmdbID)
+		} else {
+			logger.Warn("获取剧集逻辑失败: TMDB ID=%d, 错误=%v", tmdbID, err)
+		}
 		// 如果逻辑获取失败，继续使用原始数据，仅记录警告
 	}
 
@@ -123,7 +128,11 @@ func (s *TVService) applyTVLogicAndTransform(tmdbID int, originalTVShowData map[
 func (s *TVService) GetSeasonDetail(ctx context.Context, tmdbID, seasonNumber int, params url.Values) (*model.Season, *model.ServiceError) {
 	logicSeries, err := s.ensureLogicLoaded(ctx, tmdbID, params)
 	if err != nil {
-		logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("加载剧集逻辑因本地配额繁忙中止: tmdbID=%d", tmdbID)
+		} else {
+			logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
+		}
 		if logicSeries == nil {
 			return nil, err
 		}
@@ -281,7 +290,11 @@ func (s *TVService) getUpstreamSeasonDetail(ctx context.Context, tmdbID, seasonN
 func (s *TVService) GetEpisodeDetail(ctx context.Context, tmdbID, seasonNumber, episodeNumber int, params url.Values) (*model.Episode, *model.ServiceError) {
 	logicSeries, err := s.ensureLogicLoaded(ctx, tmdbID, params)
 	if err != nil {
-		logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
+		if net.IsMetadataBusy(err) {
+			logger.Debug("加载剧集逻辑因本地配额繁忙中止: tmdbID=%d", tmdbID)
+		} else {
+			logger.Warn("无法为剧集加载逻辑: TMDB ID=%d, 错误=%v", tmdbID, err)
+		}
 	}
 
 	if logicSeries != nil {

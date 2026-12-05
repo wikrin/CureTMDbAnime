@@ -30,7 +30,7 @@ type UpstreamTMDB struct {
 // 创建一个 TMDB 上游客户端实例
 func NewUpstreamTMDB() *UpstreamTMDB {
 	return &UpstreamTMDB{
-		httpClient: net.GetHTTPClient(net.ClientOptions{UseProxy: true}),
+		httpClient: net.GetHTTPClient(net.ClientOptions{UseProxy: true, MetadataSource: net.MetadataSourceTMDB}),
 	}
 }
 
@@ -50,6 +50,9 @@ func (u *UpstreamTMDB) getTMDBData(ctx context.Context, path string, params url.
 	}
 
 	resp, err := net.GetResponse(ctx, u.httpClient, fullURL, nil)
+	if err != nil {
+		return nil, model.NewServiceError(http.StatusInternalServerError, "上游请求失败", err)
+	}
 	if resp == nil {
 		return nil, model.NewServiceError(http.StatusInternalServerError, "HTTP 响应为空", err)
 	}
