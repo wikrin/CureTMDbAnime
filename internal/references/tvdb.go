@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,9 +26,11 @@ const (
 	TVDBCacheTTL          = 12 * time.Hour
 	TVDBTokenRefreshAhead = 24 * time.Hour
 	TVDBTokenTTL          = 30 * 24 * time.Hour
+	// TVDBMaxEpisodePages 限制分页数量，防止异常分页链无限循环。
+	TVDBMaxEpisodePages = 100
 )
 
-// TVDBClient provides season splitting data from TheTVDB.
+// TVDBClient 从 TheTVDB 获取分季参照数据。
 type TVDBClient struct {
 	apiClient *net.APIClient
 	baseURL   string
@@ -82,61 +86,220 @@ func (t *TVDBClient) GetSeriesEpisodes(ctx context.Context, tvdbID int) (*model.
 }
 
 func (t *TVDBClient) fetchSeriesEntry(ctx context.Context, seriesID int) (*model.SeriesEntry, error) {
-	response := make(map[string]any)
-	params := url.Values{}
-	params.Set("page", "0")
-
-	if err := t.doJSON(ctx, http.MethodGet, fmt.Sprintf("/series/%d/episodes/official/eng", seriesID), nil, params, &response); err != nil {
-		return nil, fmt.Errorf("详情查询失败: %w", err)
-	}
-
-	data, ok := response["data"].(map[string]any)
-	if !ok {
-		logger.Error("%d 响应缺少有效的 data 字段", seriesID)
-		return nil, fmt.Errorf("TVDB 响应缺少有效的 data 字段")
-	}
-	episodes, ok := data["episodes"].([]any)
-	if !ok || len(episodes) == 0 {
-		logger.Debug("%d 未返回剧集数据", seriesID)
-		return nil, nil
-	}
-
-	seriesName, ok := data["name"].(string)
+	endpoint := fmt.Sprintf("/series/%d/episodes/official/eng", seriesID)
+	params := url.Values{"page": {"0"}}
+	visited := make(map[string]struct{})
 	seasons := make(map[int]*model.SeasonEntry)
-	for _, rawEpisode := range episodes {
-		episode, ok := rawEpisode.(map[string]any)
-		if !ok {
-			continue
+	seenIDs := make(map[int]struct{})
+	seenNumbers := make(map[string]struct{})
+	var seriesName string
+	pageCount := 0
+
+	for page := 0; ; page++ {
+		if page >= TVDBMaxEpisodePages {
+			return nil, fmt.Errorf("TVDB 剧集分页超过上限 %d", TVDBMaxEpisodePages)
 		}
-		seasonNumber := collection.GetInt(episode, "seasonNumber")
-		episodeNumber := collection.GetInt(episode, "number")
-		if seasonNumber <= 0 || episodeNumber <= 0 {
-			continue
+
+		requestKey := endpoint + "?" + params.Encode()
+		if _, ok := visited[requestKey]; ok {
+			return nil, fmt.Errorf("TVDB 剧集分页出现循环: %s", requestKey)
 		}
-		season, ok := seasons[seasonNumber]
+		visited[requestKey] = struct{}{}
+
+		response := make(map[string]any)
+		if err := t.doJSON(ctx, http.MethodGet, endpoint, nil, params, &response); err != nil {
+			return nil, fmt.Errorf("详情查询失败（页 %d）: %w", page, err)
+		}
+
+		data, ok := response["data"].(map[string]any)
 		if !ok {
-			season = &model.SeasonEntry{
-				SeasonNumber: seasonNumber,
-				EpisodeCount: 0,
+			return nil, fmt.Errorf("TVDB 响应缺少有效的 data 字段（页 %d）", page)
+		}
+		episodes, ok := data["episodes"].([]any)
+		if !ok {
+			return nil, fmt.Errorf("TVDB 响应缺少有效的 episodes 字段（页 %d）", page)
+		}
+		if name, ok := data["name"].(string); ok && name != "" {
+			seriesName = name
+		}
+
+		for _, rawEpisode := range episodes {
+			episode, ok := rawEpisode.(map[string]any)
+			if !ok {
+				continue
 			}
-			seasons[seasonNumber] = season
+			seasonNumber := collection.GetInt(episode, "seasonNumber")
+			episodeNumber := collection.GetInt(episode, "number")
+			if seasonNumber <= 0 || episodeNumber <= 0 {
+				continue
+			}
+
+			// 优先按 TVDB ID 去重，同时检查季号和集号组合，
+			// 避免 ID 缺失时重复页面导致集数增加。
+			episodeID := collection.GetInt(episode, "id")
+			numberKey := fmt.Sprintf("%d:%d", seasonNumber, episodeNumber)
+			if episodeID > 0 {
+				if _, exists := seenIDs[episodeID]; exists {
+					continue
+				}
+			}
+			if _, exists := seenNumbers[numberKey]; exists {
+				continue
+			}
+			if episodeID > 0 {
+				seenIDs[episodeID] = struct{}{}
+			}
+			seenNumbers[numberKey] = struct{}{}
+
+			season := seasons[seasonNumber]
+			if season == nil {
+				season = &model.SeasonEntry{
+					SeasonNumber: seasonNumber,
+				}
+				seasons[seasonNumber] = season
+			}
+			// 采用最大集号保留编号空缺，
+			// 不能因记录缺号就认定该季集数更少。
+			if episodeNumber > season.EpisodeCount {
+				season.EpisodeCount = episodeNumber
+			}
 		}
-		season.EpisodeCount += 1
+
+		pageCount++
+		logger.Debug("TVDB 分页读取完成: tvdbID=%d, 页码=%s, 本页记录数=%d", seriesID, params.Get("page"), len(episodes))
+		next, hasNext, err := tvdbNextPage(response, data)
+		if err != nil {
+			return nil, fmt.Errorf("TVDB 剧集分页解析失败（页 %d）: %w", page, err)
+		}
+		if !hasNext {
+			break
+		}
+		endpoint, params, err = t.nextEpisodeRequest(endpoint, next)
+		if err != nil {
+			return nil, fmt.Errorf("TVDB 剧集分页链接不安全（页 %d）: %w", page, err)
+		}
 	}
 
 	if len(seasons) == 0 {
-		logger.Warn("%d 返回 %d 集剧集，但没有可用的季度信息", seriesID, len(episodes))
+		logger.Warn("%d 返回剧集数据，但没有可用的季度信息", seriesID)
 		return nil, nil
 	}
+	counts := make(map[int]int, len(seasons))
+	for number, season := range seasons {
+		counts[number] = season.EpisodeCount
+	}
+	logger.Info("TVDB 剧集读取完成: tvdbID=%d, 页数=%d, 有效去重记录数=%d, 季集号上限=%v", seriesID, pageCount, len(seenNumbers), counts)
 	result := make([]*model.SeasonEntry, 0, len(seasons))
 	for _, season := range seasons {
 		result = append(result, season)
-		logger.Info("%s 季 %d，集数: %d", seriesName, season.SeasonNumber, season.EpisodeCount)
+		logger.Debug("%s 季 %d，集数: %d（计数来源: TVDB）", seriesName, season.SeasonNumber, season.EpisodeCount)
 	}
 	sort.Slice(result, func(i, j int) bool {
 		return result[i].SeasonNumber < result[j].SeasonNumber
 	})
 	return &model.SeriesEntry{Seasons: result}, nil
+}
+
+// tvdbNextPage 兼容响应顶层或 data 对象中的 links 字段。
+// 兼容 TVDB 返回的两种位置；links 缺失表示当前页已完整，
+// links 存在但格式错误时返回错误。
+func tvdbNextPage(response, data map[string]any) (any, bool, error) {
+	rawLinks, exists := response["links"]
+	if !exists {
+		rawLinks, exists = data["links"]
+	}
+	if !exists || rawLinks == nil {
+		return nil, false, nil
+	}
+	links, ok := rawLinks.(map[string]any)
+	if !ok {
+		return nil, false, fmt.Errorf("links 字段格式错误: %T", rawLinks)
+	}
+	next, exists := links["next"]
+	if !exists || next == nil {
+		return nil, false, nil
+	}
+	return next, true, nil
+}
+
+func (t *TVDBClient) nextEpisodeRequest(currentEndpoint string, next any) (string, url.Values, error) {
+	if page, ok := tvdbPageNumber(next); ok {
+		return currentEndpoint, url.Values{"page": {strconv.Itoa(page)}}, nil
+	}
+
+	link, ok := next.(string)
+	if !ok || strings.TrimSpace(link) == "" {
+		return "", nil, fmt.Errorf("next 字段格式错误: %T", next)
+	}
+	parsed, err := url.Parse(strings.TrimSpace(link))
+	if err != nil {
+		return "", nil, fmt.Errorf("next URL 无法解析: %w", err)
+	}
+	if parsed.Fragment != "" || parsed.User != nil || parsed.Host != "" && !t.sameTVDBOrigin(parsed) {
+		return "", nil, fmt.Errorf("next URL 必须指向已配置的 TVDB 地址")
+	}
+
+	endpoint := parsed.Path
+	if parsed.IsAbs() {
+		base, err := url.Parse(t.baseURL)
+		if err != nil {
+			return "", nil, fmt.Errorf("TVDB 基础 URL 无法解析: %w", err)
+		}
+		basePath := strings.TrimRight(base.Path, "/")
+		if basePath != "" && basePath != "/" {
+			if endpoint == basePath {
+				endpoint = "/"
+			} else if strings.HasPrefix(endpoint, basePath+"/") {
+				endpoint = strings.TrimPrefix(endpoint, basePath)
+			} else {
+				return "", nil, fmt.Errorf("next URL 路径不在已配置的 TVDB 地址下")
+			}
+		}
+	}
+	if endpoint == "" {
+		endpoint = currentEndpoint
+	}
+	if endpoint != currentEndpoint {
+		return "", nil, fmt.Errorf("next URL 不是当前剧集分页端点")
+	}
+	params := parsed.Query()
+	if _, ok := tvdbPageNumber(params.Get("page")); !ok {
+		return "", nil, fmt.Errorf("next URL 缺少有效 page 参数")
+	}
+	return endpoint, params, nil
+}
+
+func tvdbPageNumber(value any) (int, bool) {
+	var page int
+	switch value := value.(type) {
+	case float64:
+		if value < 0 || value != math.Trunc(value) || value > float64(int(^uint(0)>>1)) {
+			return 0, false
+		}
+		page = int(value)
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || parsed < 0 {
+			return 0, false
+		}
+		page = parsed
+	case int:
+		page = value
+		if page < 0 {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	return page, true
+}
+
+func (t *TVDBClient) sameTVDBOrigin(next *url.URL) bool {
+	base, err := url.Parse(t.baseURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(base.Scheme, next.Scheme) && strings.EqualFold(base.Host, next.Host)
 }
 
 func (t *TVDBClient) doJSON(ctx context.Context, method, endpoint string, body any, params url.Values, result any) error {

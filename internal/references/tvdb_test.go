@@ -2,8 +2,12 @@ package references
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"curetmdbanime/internal/config"
@@ -46,5 +50,210 @@ func TestTVDBClientGetSeriesEpisodes(t *testing.T) {
 	}
 	if entry.Seasons[0].EpisodeCount != 2 || entry.Seasons[1].EpisodeCount != 1 {
 		t.Fatalf("episode counts = %d, %d; want 2, 1", entry.Seasons[0].EpisodeCount, entry.Seasons[1].EpisodeCount)
+	}
+}
+
+func configureTVDBTestClient(t *testing.T, server *httptest.Server) *TVDBClient {
+	t.Helper()
+	original := config.AppSettings
+	config.AppSettings.TVDBAPIKey = "test-key"
+	config.AppSettings.TVDBAPIURL = server.URL
+	t.Cleanup(func() { config.AppSettings = original })
+	return NewTVDBClient()
+}
+
+func TestTVDBClientGetSeriesEpisodesPaginatesAndDeduplicates(t *testing.T) {
+	var pagesMu sync.Mutex
+	pages := make(map[string]int)
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/login" {
+			w.Write([]byte(`{"data":{"token":"test-token"}}`))
+			return
+		}
+		if r.URL.Path != "/series/456/episodes/official/eng" {
+			http.NotFound(w, r)
+			return
+		}
+		page := r.URL.Query().Get("page")
+		pagesMu.Lock()
+		pages[page]++
+		pagesMu.Unlock()
+		switch page {
+		case "0":
+			// 使用同源绝对链接验证仅接受配置的来源，
+			// 同时保留全部分页查询参数。
+			fmt.Fprintf(w, `{"data":{"name":"Paged","episodes":[{"id":1,"seasonNumber":1,"number":1},{"id":2,"seasonNumber":1,"number":3},{"id":10,"seasonNumber":0,"number":1},{"id":11,"seasonNumber":1,"number":0}]},"links":{"next":%q}}`, server.URL+"/series/456/episodes/official/eng?page=1")
+		case "1":
+			w.Write([]byte(`{"data":{"episodes":[{"id":2,"seasonNumber":1,"number":3},{"id":3,"seasonNumber":1,"number":4},{"id":4,"seasonNumber":2,"number":1}]},"links":{"next":null}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	entry, err := configureTVDBTestClient(t, server).GetSeriesEpisodes(context.Background(), 456)
+	if err != nil {
+		t.Fatalf("GetSeriesEpisodes() error = %v", err)
+	}
+	if entry == nil || len(entry.Seasons) != 2 {
+		t.Fatalf("entry = %#v, want two seasons", entry)
+	}
+	if entry.Seasons[0].SeasonNumber != 1 || entry.Seasons[0].EpisodeCount != 4 {
+		t.Fatalf("season 1 = %#v, want highest unique episode number 4", entry.Seasons[0])
+	}
+	if entry.Seasons[1].SeasonNumber != 2 || entry.Seasons[1].EpisodeCount != 1 {
+		t.Fatalf("season 2 = %#v, want one episode", entry.Seasons[1])
+	}
+	pagesMu.Lock()
+	defer pagesMu.Unlock()
+	if pages["0"] != 1 || pages["1"] != 1 {
+		t.Fatalf("pages requested = %#v, want one request for pages 0 and 1", pages)
+	}
+}
+
+func TestTVDBClientDoesNotCacheIncompletePagination(t *testing.T) {
+	var pageCalls int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login":
+			w.Write([]byte(`{"data":{"token":"test-token"}}`))
+		case "/series/456/episodes/official/eng":
+			atomic.AddInt32(&pageCalls, 1)
+			if r.URL.Query().Get("page") == "0" {
+				w.Write([]byte(`{"data":{"episodes":[{"id":1,"seasonNumber":1,"number":1}]},"links":{"next":"/series/456/episodes/official/eng?page=1"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			w.Write([]byte(`{"message":"temporary failure"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := configureTVDBTestClient(t, server)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := client.GetSeriesEpisodes(context.Background(), 456); err == nil {
+			t.Fatal("GetSeriesEpisodes() unexpectedly succeeded")
+		}
+	}
+	if got := atomic.LoadInt32(&pageCalls); got != 4 {
+		t.Fatalf("episode page calls = %d, want 4; failed result was cached", got)
+	}
+}
+
+func TestTVDBClientRejectsPaginationCyclesAndPageBound(t *testing.T) {
+	t.Run("cycle", func(t *testing.T) {
+		var calls int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/login" {
+				w.Write([]byte(`{"data":{"token":"test-token"}}`))
+				return
+			}
+			atomic.AddInt32(&calls, 1)
+			next := "/series/456/episodes/official/eng?page=1"
+			if r.URL.Query().Get("page") == "1" {
+				next = "/series/456/episodes/official/eng?page=0"
+			}
+			fmt.Fprintf(w, `{"data":{"episodes":[{"id":%s,"seasonNumber":1,"number":1}]},"links":{"next":%q}}`, r.URL.Query().Get("page"), next)
+		}))
+		defer server.Close()
+		if _, err := configureTVDBTestClient(t, server).GetSeriesEpisodes(context.Background(), 456); err == nil {
+			t.Fatal("cycle unexpectedly succeeded")
+		}
+		if got := atomic.LoadInt32(&calls); got != 2 {
+			t.Fatalf("cycle requests = %d, want 2", got)
+		}
+	})
+
+	t.Run("page bound", func(t *testing.T) {
+		var calls int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/login" {
+				w.Write([]byte(`{"data":{"token":"test-token"}}`))
+				return
+			}
+			atomic.AddInt32(&calls, 1)
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			fmt.Fprintf(w, `{"data":{"episodes":[{"id":%d,"seasonNumber":1,"number":%d}]},"links":{"next":%q}}`, page+1, page+1, "/series/456/episodes/official/eng?page="+strconv.Itoa(page+1))
+		}))
+		defer server.Close()
+		if _, err := configureTVDBTestClient(t, server).GetSeriesEpisodes(context.Background(), 456); err == nil {
+			t.Fatal("unbounded pagination unexpectedly succeeded")
+		}
+		if got := atomic.LoadInt32(&calls); got != TVDBMaxEpisodePages {
+			t.Fatalf("bounded requests = %d, want %d", got, TVDBMaxEpisodePages)
+		}
+	})
+}
+
+func TestTVDBClientRejectsMalformedPaginationResponse(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "missing data", body: `{"links":{"next":null}}`},
+		{name: "missing episodes", body: `{"data":{},"links":{"next":null}}`},
+		{name: "external next", body: `{"data":{"episodes":[]},"links":{"next":"https://external.invalid/series/456/episodes/official/eng?page=1"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/login" {
+					w.Write([]byte(`{"data":{"token":"test-token"}}`))
+					return
+				}
+				w.Write([]byte(tt.body))
+			}))
+			defer server.Close()
+			if _, err := configureTVDBTestClient(t, server).GetSeriesEpisodes(context.Background(), 456); err == nil {
+				t.Fatal("malformed response unexpectedly succeeded")
+			}
+		})
+	}
+}
+
+func TestTVDBClientCancellationIsNotCached(t *testing.T) {
+	var calls int32
+	started := make(chan struct{})
+	var startedOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/login" {
+			w.Write([]byte(`{"data":{"token":"test-token"}}`))
+			return
+		}
+		if atomic.AddInt32(&calls, 1) == 1 {
+			startedOnce.Do(func() { close(started) })
+			<-r.Context().Done()
+			return
+		}
+		w.Write([]byte(`{"data":{"episodes":[{"id":1,"seasonNumber":1,"number":1}]}}`))
+	}))
+	defer server.Close()
+	client := configureTVDBTestClient(t, server)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.GetSeriesEpisodes(ctx, 456)
+		errCh <- err
+	}()
+	<-started
+	cancel()
+	if err := <-errCh; err == nil {
+		t.Fatal("canceled GetSeriesEpisodes() unexpectedly succeeded")
+	}
+	if entry, err := client.GetSeriesEpisodes(context.Background(), 456); err != nil || entry == nil {
+		t.Fatalf("retry after cancellation = %#v, %v; canceled result was cached", entry, err)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("episode calls = %d, want 2", got)
 	}
 }
