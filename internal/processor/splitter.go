@@ -174,6 +174,7 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 		}
 		go func() {
 			defer cancel()
+			started := time.Now()
 			logger.Debug("开始共享分季构建: tmdbID=%d, 构建超时=%s", tmdbID, logicBuildTimeout)
 			logic, err := ss.processTV(buildCtx, tmdbID, originalInfo, buildParams)
 			if buildCtx.Err() != nil {
@@ -186,8 +187,6 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 				build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
 				if previous, found := ss.lastGoodCache.Get(cacheKey); found {
 					build.logic, _ = previous.(*model.LogicSeries)
-					_, expires, _ := ss.lastGoodCache.GetWithExpiration(cacheKey)
-					logger.Warn("分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
 				}
 			} else if logic != nil {
 				ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
@@ -196,6 +195,33 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 				ss.logicCache.Set(cacheKey, checkedUnmodified{}, cache.DefaultExpiration)
 				ss.lastGoodCache.Delete(cacheKey)
 			}
+			outcome := "未检查"
+			outputCounts := make(map[int]int)
+			if build.logic != nil {
+				for _, season := range build.logic.Seasons {
+					outputCounts[season.SeasonNumber] = len(season.EpisodesMap)
+				}
+			}
+			if build.logic == nil && originalInfo != nil {
+				var originalShow model.TVShow
+				if originalShow.Decode(originalInfo) == nil {
+					outputCounts = originalShow.SeasonEpisodeCounts()
+				}
+			}
+			if err != nil {
+				outcome = "失败"
+				if build.logic != nil {
+					_, expires, _ := ss.lastGoodCache.GetWithExpiration(cacheKey)
+					logger.Warn("分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
+				} else {
+					logger.Warn("分季构建失败，保留原始结构且不缓存失败结果: tmdbID=%d, 原因=%v", tmdbID, err)
+				}
+			} else if logic != nil {
+				outcome = "已修正"
+			} else if originalInfo != nil {
+				outcome = "保留原始结构"
+			}
+			logger.Info("分季构建完成: tmdbID=%d, 结果=%s, 输出结构=%v, 耗时=%s", tmdbID, outcome, outputCounts, time.Since(started).Round(time.Millisecond))
 			delete(ss.builds, tmdbID)
 			close(build.done)
 		}()
@@ -399,15 +425,21 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 		return nil, err
 	}
 	if seriesEntry == nil {
+		logger.Info("保留原始分季结构: tmdbID=%d, 原因=未找到可用参照", tmdbID)
 		return nil, nil
 	}
 	seasonEpisodeCounts := tvShow.SeasonEpisodeCounts()
+	referenceCounts := make(map[int]int, len(seriesEntry.Seasons))
+	for _, season := range seriesEntry.Seasons {
+		referenceCounts[season.SeasonNumber] = season.EpisodeCount
+	}
+	logger.Debug("分季集数比较: tmdbID=%d, 原始结构=%v, 参照结构=%v", tmdbID, seasonEpisodeCounts, referenceCounts)
 	hasIncludes := false
 	for _, season := range seriesEntry.Seasons {
 		hasIncludes = hasIncludes || len(season.Include) > 0
 	}
 	if !hasIncludes && !seriesEntry.HasInconsistent(seasonEpisodeCounts) {
-		logger.Info("剧集各季度集数一致，使用原始数据: Seasons=%v", seasonEpisodeCounts)
+		logger.Info("保留原始分季结构: tmdbID=%d, 原因=集数未超出参照且无显式映射", tmdbID)
 		return nil, nil
 	}
 
