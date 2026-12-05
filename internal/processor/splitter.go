@@ -367,62 +367,79 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	if err != nil {
 		return nil, err
 	}
-	if RawEps == nil {
-		return logicSeries, nil
-	}
 
-	// 剧集映射
+	// 只有参照条目能定义分季边界，最后一个已知季接收溢出集数；
+	// 即使没有剩余原始剧集，显式引用仍保留指定位置。
 	mapping := series.EpisodeMapping()
-	// 缺失剧集
 	missingEps := series.MissingEpisodesBySeason()
-
-	currSIdx := series.MinSeason()
-	seasonsName := series.SeasonNames()
-	currMissing := missingEps[currSIdx]
-	logicEpNum := 0
-
-	for i, ep := range RawEps {
-
+	seasonNumbers := make([]int, 0, len(missingEps))
+	for number := range missingEps {
+		seasonNumbers = append(seasonNumbers, number)
+		if mapping[number] == nil {
+			mapping[number] = make(map[int]*model.EpisodeMap)
+		}
+	}
+	sort.Ints(seasonNumbers)
+	if len(seasonNumbers) == 0 {
+		return nil, fmt.Errorf("reference has no seasons")
+	}
+	included := make(map[model.IntPair]bool)
+	for _, episodes := range mapping {
+		for _, ep := range episodes {
+			if ep.Type == "tv" && (ep.TMDBID == nil || *ep.TMDBID == tmdbID) {
+				included[ep.MappingKey()] = true
+			}
+		}
+	}
+	referenceCount, referenceTotal := 0, 0
+	for _, season := range series.Seasons {
+		referenceTotal += season.EpisodeCount
+	}
+	for _, missing := range missingEps {
+		referenceCount += len(missing)
+	}
+	seasonIdx := 0
+	allocatedCount, overflowCount := 0, 0
+	for _, ep := range RawEps {
 		seasonNum := collection.GetInt(ep, "season_number")
 		episodeNum := collection.GetInt(ep, "episode_number")
-		if seasonNum != 0 && episodeNum != 0 {
-			key := fmt.Sprintf("S%dE%d", seasonNum, episodeNum)
-			rawEpLookup[key] = ep
+		rawEpLookup[fmt.Sprintf("S%dE%d", seasonNum, episodeNum)] = ep
+		if included[model.IntPair{Season: seasonNum, Episode: episodeNum}] {
+			continue
 		}
-
-		if len(currMissing) > 0 {
-			logicEpNum = currMissing[0]
-			currMissing = currMissing[1:]
+		for seasonIdx < len(seasonNumbers)-1 && len(missingEps[seasonNumbers[seasonIdx]]) == 0 {
+			seasonIdx++
+		}
+		allocatedCount++
+		number := seasonNumbers[seasonIdx]
+		order := 0
+		if missing := missingEps[number]; len(missing) > 0 {
+			order = missing[0]
+			missingEps[number] = missing[1:]
 		} else {
-			logicEpNum++
-		}
-
-		if _, ok := mapping[currSIdx]; !ok {
-			mapping[currSIdx] = make(map[int]*model.EpisodeMap)
-		}
-
-		mapping[currSIdx][logicEpNum] = &model.EpisodeMap{
-			Order:         logicEpNum,
-			EpisodeNumber: &episodeNum,
-			SeasonNumber:  &seasonNum,
-			Type:          "tv",
-			TMDBID:        &tmdbID,
-		}
-
-		isLast := i == len(RawEps)-1
-
-		for (func() bool { _, exists := missingEps[currSIdx]; return exists && len(currMissing) == 0 })() || isLast {
-			airDate, posterPath := ss.getFirstEpisodeMetadata(ctx, rawEpLookup, mapping[currSIdx], params)
-			seasonsName := seasonsName[currSIdx]
-			logicSeries.AddSeason(&seasonsName, &airDate, currSIdx,
-				mapping[currSIdx], map[string]any{"poster_path": posterPath})
-			if isLast {
-				break
+			overflowCount++
+			order = series.Season(number).EpisodeCount
+			for existing := range mapping[number] {
+				if existing > order {
+					order = existing
+				}
 			}
-			currSIdx++
-			currMissing = missingEps[currSIdx]
-			logicEpNum = 0
+			order++
 		}
+		mapping[number][order] = &model.EpisodeMap{
+			Order: order, EpisodeNumber: &episodeNum, SeasonNumber: &seasonNum,
+			Type: "tv", TMDBID: &tmdbID,
+		}
+	}
+	if overflowCount > 0 {
+		finalSeason := seasonNumbers[len(seasonNumbers)-1]
+		logger.Info("参照集数不足，剩余剧集保留在最后已知季: tmdbID=%d, 参照总集数=%d, 实际参与分配集数=%d, 溢出集数=%d, 保留季=%d, 该季最终集数=%d, 参照可分配集数=%d", tmdbID, referenceTotal, allocatedCount, overflowCount, finalSeason, len(mapping[finalSeason]), referenceCount)
+	}
+	seasonNames := series.SeasonNames()
+	for _, number := range seasonNumbers {
+		airDate, posterPath := ss.getFirstEpisodeMetadata(ctx, rawEpLookup, mapping[number], params)
+		name := seasonNames[number]
+		logicSeries.AddSeason(&name, &airDate, number, mapping[number], map[string]any{"poster_path": posterPath})
 	}
 
 	return logicSeries, nil
