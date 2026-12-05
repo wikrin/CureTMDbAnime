@@ -1,7 +1,15 @@
 package references
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"curetmdbanime/internal/config"
+	"curetmdbanime/internal/model"
 )
 
 func TestExtractSeasonNumber(t *testing.T) {
@@ -116,5 +124,93 @@ func TestNumberConverter(t *testing.T) {
 				t.Errorf("numberConverter(%q) = %v, want %v", tt.input, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestBangumiEpisodeCountProvenance(t *testing.T) {
+	tests := []struct {
+		name      string
+		detail    map[string]any
+		wantCount int
+		estimated bool
+	}{
+		{name: "explicit eps", detail: map[string]any{BangumiEpisodes: float64(24)}, wantCount: 24},
+		{name: "explicit total episodes", detail: map[string]any{BangumiEpisodes: float64(0), BangumiTotalEpisodes: float64(13)}, wantCount: 13},
+		{name: "zero values", detail: map[string]any{BangumiEpisodes: float64(0), BangumiTotalEpisodes: float64(0)}, wantCount: DefaultEpisodeCount, estimated: true},
+		{name: "unknown values", detail: map[string]any{BangumiEpisodes: "unknown"}, wantCount: DefaultEpisodeCount, estimated: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			count, estimated := bangumiEpisodeCount(tt.detail)
+			if count != tt.wantCount || estimated != tt.estimated {
+				t.Fatalf("bangumiEpisodeCount(%#v) = (%d, %t), want (%d, %t)", tt.detail, count, estimated, tt.wantCount, tt.estimated)
+			}
+		})
+	}
+}
+
+func TestBangumiSeasonInfoAggregatesEstimatedCount(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(ContentTypeHeader, ApplicationJSON)
+		switch r.URL.Path {
+		case "/v0/subjects/1/subjects":
+			w.Write([]byte(`[{"id":2,"relation":"续集"}]`))
+		case "/v0/subjects/2/subjects":
+			w.Write([]byte(`[]`))
+		case "/v0/subjects/1":
+			w.Write([]byte(`{"id":1,"name":"Example Season 1","name_cn":"示例 第一季","eps":10}`))
+		case "/v0/subjects/2":
+			// 缺少 eps 和 total_episodes，此条目使用默认估计值 12。
+			w.Write([]byte(`{"id":2,"name":"Example Season 1","name_cn":"示例 第一季"}`))
+		case "/v0/episodes":
+			w.Write([]byte(`{"data":[{"sort":1,"ep":2}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	original := config.AppSettings
+	config.AppSettings.BangumiAPIURL = server.URL
+	config.AppSettings.BangumiUseProxy = false
+	defer func() { config.AppSettings = original }()
+
+	entry, err := NewBangumiAPIClient().SeasonInfo(context.Background(), map[string]any{BangumiResponseID: float64(1)})
+	if err != nil {
+		t.Fatalf("SeasonInfo() error = %v", err)
+	}
+	if entry == nil || len(entry.Seasons) != 1 {
+		t.Fatalf("SeasonInfo() = %#v, want one merged season", entry)
+	}
+	season := entry.Seasons[0]
+	if season.EpisodeCount != 22 {
+		t.Fatalf("merged episode count = %d, want explicit 10 + estimated 12", season.EpisodeCount)
+	}
+	if !season.EpisodeCountEstimated {
+		t.Fatal("merged season lost estimated component provenance")
+	}
+}
+
+func TestSeasonEntryEpisodeCountEstimatedIsInternal(t *testing.T) {
+	encoded, err := json.Marshal(model.SeasonEntry{EpisodeCount: 12, EpisodeCountEstimated: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "EpisodeCountEstimated") || strings.Contains(string(encoded), "episode_count_estimated") {
+		t.Fatalf("internal provenance field was serialized: %s", encoded)
+	}
+
+	var series model.SeriesEntry
+	if err := series.Decode(map[string]any{
+		"seasons": []any{map[string]any{
+			"episode_count":           float64(12),
+			"episode_count_estimated": true,
+			"season_number":           float64(1),
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(series.Seasons) != 1 || series.Seasons[0].EpisodeCountEstimated {
+		t.Fatalf("rule decoding unexpectedly populated internal provenance: %#v", series.Seasons)
 	}
 }

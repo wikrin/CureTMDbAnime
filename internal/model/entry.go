@@ -42,10 +42,11 @@ func (ie *IncludeEntry) IsSpecialSeason() bool {
 
 // 季的条目信息
 type SeasonEntry struct {
-	Name         *string         `mapstructure:"name,omitempty"`    // 季名称
-	EpisodeCount int             `mapstructure:"episode_count"`     // 剧集总数
-	SeasonNumber int             `mapstructure:"season_number"`     // 季编号
-	Include      []*IncludeEntry `mapstructure:"include,omitempty"` // 包含的剧集范围
+	Name                  *string         `mapstructure:"name,omitempty"`    // 季名称
+	EpisodeCount          int             `mapstructure:"episode_count"`     // 剧集总数
+	EpisodeCountEstimated bool            `mapstructure:"-" json:"-"`        // 是否使用了 Bangumi 默认集数估计
+	SeasonNumber          int             `mapstructure:"season_number"`     // 季编号
+	Include               []*IncludeEntry `mapstructure:"include,omitempty"` // 包含的剧集范围
 }
 
 // 检查该季条目的 Include 列表中是否包含特殊季（第0季）的条目

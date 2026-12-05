@@ -123,6 +123,10 @@ REFERENCE_PRIORITY=tvdb,bangumi TVDB_API_KEY=your-api-key ./curetmdbanime
 分季参照源的执行顺序固定为 `CureTMDb -> REFERENCE_PRIORITY -> TMDB 原始数据`。
 `CureTMDb` 不可通过配置调整；`bangumi` 和 `tvdb` 可以按需调整顺序。
 
+### Bangumi 集数来源
+
+Bangumi 季详情优先使用正数 `eps`，否则使用正数 `total_episodes`。当两个字段都缺失、为零或无法识别时，沿用现有默认值 12，并在内部季条目中标记该集数为估算值；明确的 `eps` 或 `total_episodes` 不标记为估算。多个 Bangumi 条目合并为同一季时，集数仍按原规则相加，只要任一组成条目使用默认值，合并季就保留估算标记。该标记只用于来源说明，不改变现有分季和拆分行为，也不会出现在规则文件解码或对外 JSON 中。
+
 源码不包含 TVDB API 密钥。官方 Release 二进制及 Docker 镜像在构建时注入密钥，运行时仍可通过 `TVDB_API_KEY` 或 `--tvdb-api-key` 覆盖。源码构建默认没有密钥，未配置时跳过 TVDB 查询，其他功能不受影响。空环境变量视为未设置；可通过 `--tvdb-api-key=` 显式禁用内置密钥。
 
 ## 构建与发布

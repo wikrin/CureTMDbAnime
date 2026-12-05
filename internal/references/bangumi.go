@@ -419,6 +419,16 @@ func (b *BangumiAPIClient) GetAllSequels(ctx context.Context, bid int) ([]int, e
 	return sequence, nil
 }
 
+// 从 Bangumi 详情读取明确集数；eps 和 total_episodes 均不可用时使用默认估计值。
+func bangumiEpisodeCount(detail map[string]any) (count int, estimated bool) {
+	for _, key := range []string{BangumiEpisodes, BangumiTotalEpisodes} {
+		if value := collection.GetInt(detail, key); value > 0 {
+			return value, false
+		}
+	}
+	return DefaultEpisodeCount, true
+}
+
 // 处理 Bangumi 条目以创建 SeriesEntry
 func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) (*model.SeriesEntry, error) {
 	if item == nil {
@@ -462,24 +472,30 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 
 		num := b.ExtractSeasonNumber(name, nameCN)
 
-		eps := DefaultEpisodeCount
-		if val, ok := detail[BangumiEpisodes].(float64); ok && val > 0 {
-			eps = int(val)
-		} else if val, ok := detail[BangumiTotalEpisodes].(float64); ok && val > 0 {
-			eps = int(val)
+		eps, estimated := bangumiEpisodeCount(detail)
+		if estimated {
+			logger.Warn("Bangumi 集数未知，使用默认估计值: bangumiID=%d, 季号=%d, 估计集数=%d", sid, num, eps)
+		} else {
+			countSource := BangumiEpisodes
+			if collection.GetInt(detail, BangumiEpisodes) <= 0 {
+				countSource = BangumiTotalEpisodes
+			}
+			logger.Debug("Bangumi 集数依据: bangumiID=%d, 季号=%d, 集数=%d, 来源=%s", sid, num, eps, countSource)
 		}
 
 		if _, ok := bgmSeasons[num]; !ok {
 			bgmSeasons[num] = &model.SeasonEntry{
-				EpisodeCount: eps,
-				Name:         &nameCN,
-				SeasonNumber: num,
+				EpisodeCount:          eps,
+				EpisodeCountEstimated: estimated,
+				Name:                  &nameCN,
+				SeasonNumber:          num,
 			}
 		} else {
 			isSortEqualEp, err := b.IsFirstEpisodeSequential(ctx, sid)
 			if err != nil {
 				logger.Error("错误=%v", err)
 				bgmSeasons[num].EpisodeCount += eps
+				bgmSeasons[num].EpisodeCountEstimated = bgmSeasons[num].EpisodeCountEstimated || estimated
 				continue
 			}
 
@@ -492,12 +508,14 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 				}
 				newNum := maxSeasonNum + 1
 				bgmSeasons[newNum] = &model.SeasonEntry{
-					EpisodeCount: eps,
-					Name:         &nameCN,
-					SeasonNumber: newNum,
+					EpisodeCount:          eps,
+					EpisodeCountEstimated: estimated,
+					Name:                  &nameCN,
+					SeasonNumber:          newNum,
 				}
 			} else {
 				bgmSeasons[num].EpisodeCount += eps
+				bgmSeasons[num].EpisodeCountEstimated = bgmSeasons[num].EpisodeCountEstimated || estimated
 			}
 		}
 	}
