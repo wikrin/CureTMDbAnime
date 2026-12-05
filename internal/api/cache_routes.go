@@ -13,15 +13,8 @@ import (
 )
 
 func GetLogic(tmdbID int) *model.LogicSeries {
-	logicCache := processor.GetSeasonSplitterInstance().GetLogicCache()
-	cacheKey := fmt.Sprintf("logic_series_%d", tmdbID)
-
-	if cachedLogic, found := logicCache.Get(cacheKey); found {
-		if logic, ok := cachedLogic.(*model.LogicSeries); ok {
-			return logic
-		}
-	}
-	return nil
+	logic, _ := processor.GetSeasonSplitterInstance().CachedLogicSeries(tmdbID)
+	return logic
 }
 
 // 注册缓存 API 路由

@@ -31,6 +31,9 @@ func NewTVService() *TVService {
 // 确保给定 tmdbID 的 LogicSeries 已加载到缓存
 // 这是处理自定义剧集逻辑的前提
 func (s *TVService) ensureLogicLoaded(ctx context.Context, tmdbID int, params url.Values) *model.ServiceError {
+	if _, found := s.splitter.CachedLogicSeries(tmdbID); found {
+		return nil
+	}
 	// 尝试从上游获取原始信息
 	originalTVShowData, err := s.upstream.GetTVDetail(ctx, tmdbID, params)
 	if err != nil {
@@ -131,9 +134,8 @@ func (s *TVService) GetSeasonDetail(ctx context.Context, tmdbID, seasonNumber in
 	}
 
 	// 尝试从缓存中获取剧集逻辑
-	logicCacheEntry, found := s.splitter.GetLogicCache().Get(fmt.Sprintf("logic_series_%d", tmdbID))
-	if found {
-		logicSeries := logicCacheEntry.(*model.LogicSeries)
+	logicSeries, _ := s.splitter.CachedLogicSeries(tmdbID)
+	if logicSeries != nil {
 
 		// 尝试合并并返回逻辑季信息
 		logicSeason, mergeErr := s.fetchAndMergeLogicSeasonEpisodes(ctx, tmdbID, seasonNumber, params, logicSeries)
@@ -268,9 +270,8 @@ func (s *TVService) GetEpisodeDetail(ctx context.Context, tmdbID, seasonNumber, 
 	}
 
 	// 尝试从缓存中获取剧集逻辑
-	logicCacheEntry, found := s.splitter.GetLogicCache().Get(fmt.Sprintf("logic_series_%d", tmdbID))
-	if found {
-		logicSeries := logicCacheEntry.(*model.LogicSeries)
+	logicSeries, _ := s.splitter.CachedLogicSeries(tmdbID)
+	if logicSeries != nil {
 
 		// 尝试获取并应用逻辑剧集信息
 		logicEpisode, serviceErr := s.fetchAndApplyLogicEpisodeDetail(ctx, tmdbID, seasonNumber, episodeNumber, params, logicSeries)

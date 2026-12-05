@@ -108,7 +108,7 @@ func configureSplitterReference(t *testing.T, ss *SeasonSplitter, data string) {
 }
 
 func originalTestShow() map[string]any {
-	return map[string]any{"id": 7, "name": "test", "original_name": "test", "vote_average": 8.0, "number_of_seasons": 1, "seasons": []any{map[string]any{"season_number": 1, "episode_count": 10, "air_date": "2024-01-01"}}}
+	return map[string]any{"id": 7, "name": "test", "original_name": "test", "first_air_date": "2024-01-01", "vote_average": 8.0, "number_of_seasons": 1, "seasons": []any{map[string]any{"season_number": 1, "episode_count": 10, "air_date": "2024-01-01"}}}
 }
 
 func TestGetLogicSeriesSingleflightCancellation(t *testing.T) {
@@ -217,4 +217,52 @@ func TestGetLogicSeriesDirectConstructionConcurrentInit(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestGetLogicSeriesCachesCheckedUnmodifiedOnly(t *testing.T) {
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) { t.Errorf("unexpected upstream request: %s", r.URL.Path) })
+	configureSplitterReference(t, ss, `{"7":{"seasons":[{"season_number":1,"episode_count":10}]}}`)
+	logic, err := ss.GetLogicSeries(context.Background(), 7, nil, nil)
+	require.Nil(t, err)
+	require.Nil(t, logic)
+	_, found := ss.CachedLogicSeries(7)
+	require.False(t, found, "unchecked must stay distinct from unmodified")
+	logic, err = ss.GetLogicSeries(context.Background(), 7, originalTestShow(), url.Values{})
+	require.Nil(t, err)
+	require.Nil(t, logic)
+	logic, found = ss.CachedLogicSeries(7)
+	require.True(t, found)
+	require.Nil(t, logic)
+	// 缓存过期前，即使新输入格式错误，也不能触发重复的参照检查。
+	_, err = ss.GetLogicSeries(context.Background(), 7, map[string]any{"id": "invalid"}, nil)
+	require.Nil(t, err)
+}
+
+func TestGetLogicSeriesReferenceFailureNotNegativeCached(t *testing.T) {
+	var calls atomic.Int32
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":"temporary"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	})
+	configureSplitterReference(t, ss, `{}`)
+	config.AppSettings.ReferencePriority = []string{"bangumi"}
+	config.AppSettings.BangumiAPIURL = config.AppSettings.TmdbAPIURL + "/"
+	ss.bangumiAPI = references.NewBangumiAPIClient()
+	original := originalTestShow()
+	original["origin_country"] = []string{"JP"}
+	original["genres"] = []any{map[string]any{"id": float64(16)}}
+	_, err := ss.GetLogicSeries(context.Background(), 7, original, nil)
+	require.NotNil(t, err)
+	_, found := ss.CachedLogicSeries(7)
+	require.False(t, found)
+	logic, err := ss.GetLogicSeries(context.Background(), 7, original, nil)
+	require.Nil(t, err)
+	require.Nil(t, logic)
+	_, found = ss.CachedLogicSeries(7)
+	require.True(t, found)
+	require.EqualValues(t, 2, calls.Load())
 }

@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -114,6 +115,27 @@ func (ss *SeasonSplitter) initLogicCacheLocked() {
 	}
 }
 
+// checkedUnmodified 区分已完成且无需修正的检查与缓存未命中；
+// 检查失败时不保存该标记，以便后续重试。
+type checkedUnmodified struct{}
+
+// CachedLogicSeries 返回完整检查的结果；当 found 为 true 且剧集为空时，
+// 表示参照检查已完成，并决定保留上游结构。
+func (ss *SeasonSplitter) CachedLogicSeries(tmdbID int) (*model.LogicSeries, bool) {
+	entry, found := ss.GetLogicCache().Get(fmt.Sprintf("logic_series_%d", tmdbID))
+	if !found {
+		return nil, false
+	}
+	switch result := entry.(type) {
+	case *model.LogicSeries:
+		return result, true
+	case checkedUnmodified:
+		return nil, true
+	default:
+		return nil, false
+	}
+}
+
 // GetLogicSeries 按 ID 合并构建；调用方只控制自己的等待，
 // 共享任务保留请求上下文值，并使用独立且有上限的执行时间。
 func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*model.LogicSeries, *model.ServiceError) {
@@ -124,9 +146,15 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 	ss.buildMu.Lock()
 	ss.initLogicCacheLocked()
 	if cachedLogic, found := ss.logicCache.Get(cacheKey); found {
-		if logic, ok := cachedLogic.(*model.LogicSeries); ok {
+		switch logic := cachedLogic.(type) {
+		case *model.LogicSeries:
+			logger.Debug("分季缓存命中: tmdbID=%d, 结果=已修正", tmdbID)
 			ss.buildMu.Unlock()
 			return logic, nil
+		case checkedUnmodified:
+			logger.Debug("分季缓存命中: tmdbID=%d, 结果=无需修正", tmdbID)
+			ss.buildMu.Unlock()
+			return nil, nil
 		}
 	}
 	build := ss.builds[tmdbID]
@@ -142,6 +170,9 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 			defer cancel()
 			logger.Debug("开始共享分季构建: tmdbID=%d, 构建超时=%s", tmdbID, logicBuildTimeout)
 			logic, err := ss.processTV(buildCtx, tmdbID, originalInfo, buildParams)
+			if buildCtx.Err() != nil {
+				logic, err = nil, buildCtx.Err()
+			}
 			ss.buildMu.Lock()
 			defer ss.buildMu.Unlock()
 			build.logic = logic
@@ -149,6 +180,8 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 				build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
 			} else if logic != nil {
 				ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
+			} else if originalInfo != nil {
+				ss.logicCache.Set(cacheKey, checkedUnmodified{}, cache.DefaultExpiration)
 			}
 			delete(ss.builds, tmdbID)
 			close(build.done)
@@ -168,14 +201,18 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 
 // 从 CureTMDb 获取剧集信息
 func (ss *SeasonSplitter) fetchCureTMDbEntry(ctx context.Context, tvShow model.TVShow) (*model.SeriesEntry, error) {
-	if res, e := ss.cureTMDb.GetSeasonInfo(ctx, tvShow.ID); e == nil && len(res) > 0 {
-		var se model.SeriesEntry
-		if err := se.Decode(res); err != nil {
-			return nil, err
-		}
-		return &se, nil
+	res, err := ss.cureTMDb.GetSeasonInfo(ctx, tvShow.ID)
+	if err != nil {
+		return nil, err
 	}
-	return nil, nil
+	if len(res) == 0 {
+		return nil, nil
+	}
+	var entry model.SeriesEntry
+	if err := entry.Decode(res); err != nil {
+		return nil, err
+	}
+	return &entry, nil
 }
 
 // 从 Bangumi API 获取剧集信息
@@ -201,7 +238,7 @@ func (ss *SeasonSplitter) handleTwoSeasonsCheck(ctx context.Context, tvShow mode
 	bangumiItems, err := ss.bangumiAPI.Search(ctx, *tvShow.OriginalName, airDate)
 	if err != nil {
 		logger.Error("Bangumi API 搜索 seasonCount=2 失败: %v", err)
-		return false, nil // 搜索失败不阻断流程，继续执行通用搜索
+		return false, err
 	}
 
 	if len(bangumiItems) == 0 {
@@ -250,7 +287,7 @@ func (ss *SeasonSplitter) performGeneralBangumiSearch(ctx context.Context, tvSho
 	bangumiItems, err := ss.bangumiAPI.Search(ctx, *tvShow.OriginalName, airDateStr)
 	if err != nil {
 		logger.Error("Bangumi API 通用搜索季信息 (seasonCount < 3) 失败: %v", err)
-		return nil, nil // 搜索失败返回 nil, nil，由调用者决定如何处理
+		return nil, err
 	}
 
 	if len(bangumiItems) == 0 {
@@ -273,15 +310,20 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 		return seriesEntry, err
 	}
 
+	var failures []error
+	if err != nil {
+		failures = append(failures, err)
+	}
+
 	// 仅处理日本动漫且季数较少 (<3) 的情况
 	isAnime := slices.Contains(tvShow.GenreIds(), 16)
 	if !isAnime || !slices.Contains(tvShow.OriginCountry, "JP") {
-		return nil, nil
+		return nil, errors.Join(failures...)
 	}
 
 	seasonCount := tvShow.ValidSeasonCount()
 	if seasonCount <= 0 || seasonCount >= 3 {
-		return nil, nil
+		return nil, errors.Join(failures...)
 	}
 
 	for _, referenceName := range config.AppSettings.ReferencePriority {
@@ -295,9 +337,10 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 			if seasonCount == 2 {
 				shouldSkip, checkErr := ss.handleTwoSeasonsCheck(ctx, tvShow)
 				if checkErr != nil {
+					failures = append(failures, checkErr)
 					logger.Warn("分季依据 bangumi 2季特殊检查失败，继续通用查询: %v", checkErr)
 				} else if shouldSkip {
-					return nil, nil
+					return nil, errors.Join(failures...)
 				}
 			}
 			entry, err = ss.fetchBangumiEntry(ctx, tvShow)
@@ -307,6 +350,7 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 			}
 		}
 		if err != nil {
+			failures = append(failures, err)
 			logger.Warn("分季依据 %s 获取信息失败: %v", referenceName, err)
 			continue
 		}
@@ -317,7 +361,7 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 		logger.Info("分季依据返回空结果: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
 	}
 	logger.Info("分季依据均未返回结果: tmdbID=%d", tvShow.ID)
-	return nil, nil
+	return nil, errors.Join(failures...)
 }
 
 func (ss *SeasonSplitter) fetchTVDBEntry(ctx context.Context, tvdbID int) (*model.SeriesEntry, error) {
