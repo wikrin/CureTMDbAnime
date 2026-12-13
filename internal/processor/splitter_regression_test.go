@@ -60,7 +60,7 @@ func TestBuildLogicSeriesReferenceBoundaries(t *testing.T) {
 				entry.Seasons = append(entry.Seasons, &model.SeasonEntry{SeasonNumber: n, EpisodeCount: tc.counts[i]})
 			}
 			vote := 8.0
-			logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, entry, url.Values{})
+			logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
 			require.NoError(t, err)
 			require.Len(t, logic.Seasons, len(tc.want))
 			for i, n := range tc.numbers {
@@ -90,7 +90,7 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 		{SeasonNumber: 4, EpisodeCount: 1},
 	}}
 	vote := 8.0
-	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, entry, url.Values{})
+	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
 	require.NoError(t, err)
 	require.Len(t, logic.Seasons, 3)
 	require.Equal(t, 0, logic.Seasons[0].EpisodesMap[1].SeasonNum())
@@ -323,7 +323,7 @@ func TestBuildLogicSeriesRejectsRequiredSpecialFailure(t *testing.T) {
 	zero, one := 0, 1
 	vote := 8.0
 	entry := &model.SeriesEntry{Seasons: []*model.SeasonEntry{{SeasonNumber: 1, EpisodeCount: 8, Include: []*model.IncludeEntry{{Order: 1, Count: 1, SeasonNumber: &zero, EpisodeNumber: &one, Type: "tv"}}}}}
-	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{NumberOfSeasons: 1, VoteAverage: &vote}, entry, nil)
+	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{NumberOfSeasons: 1, VoteAverage: &vote}, &seriesReference{entry, "curetmdb"}, nil)
 	require.Error(t, err)
 	require.Nil(t, logic)
 }

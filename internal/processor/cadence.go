@@ -7,11 +7,11 @@ import (
 	"curetmdbanime/internal/collection"
 )
 
-// 播出节奏仅用于诊断；无论日期缺失还是出现明显休播，
-// 分季边界始终只由参照条目决定。
+// 剧集按播出顺序传入。保留原始下标，避免把已知季内的休播当成溢出边界。
 type episodeCadence struct {
 	dated, missing, hiatus, irregular, sameDay int
 	medianDays, continuity                     float64
+	gaps                                       []int // gaps[i] 是第 i 集与其直接前一集的间隔，日期缺失时为零
 }
 
 func validEpisodeDate(episode map[string]any) string {
@@ -22,51 +22,54 @@ func validEpisodeDate(episode map[string]any) string {
 	return date
 }
 
+func (c episodeCadence) longGap(days int) bool {
+	return c.medianDays > 0 && float64(days) > max(28, 4*c.medianDays)
+}
+
 func analyzeEpisodeCadence(episodes []map[string]any) episodeCadence {
-	result := episodeCadence{}
-	dates := make([]time.Time, 0, len(episodes))
-	for _, episode := range episodes {
-		date := validEpisodeDate(episode)
-		if date == "" {
+	result := episodeCadence{gaps: make([]int, len(episodes))}
+	var last time.Time
+	sorted := make([]int, 0, len(episodes))
+	for i, episode := range episodes {
+		d, err := time.Parse(time.DateOnly, collection.GetString(episode, "air_date"))
+		if err != nil {
 			result.missing++
+			last = time.Time{}
 			continue
 		}
-		parsed, _ := time.Parse(time.DateOnly, date)
-		dates = append(dates, parsed)
-	}
-	result.dated = len(dates)
-	sort.Slice(dates, func(i, j int) bool { return dates[i].Before(dates[j]) })
-	gaps := make([]float64, 0, len(dates))
-	for i := 1; i < len(dates); i++ {
-		days := dates[i].Sub(dates[i-1]).Hours() / 24
-		if days == 0 {
-			result.sameDay++
-			continue
+		result.dated++
+		if !last.IsZero() {
+			days := int(d.Sub(last).Hours() / 24)
+			if days == 0 {
+				result.sameDay++
+			} else if days > 0 {
+				result.gaps[i] = days
+				sorted = append(sorted, days)
+			}
 		}
-		gaps = append(gaps, days)
+		last = d
 	}
-	if len(gaps) == 0 {
+	if len(sorted) == 0 {
 		return result
 	}
-	sorted := append([]float64(nil), gaps...)
-	sort.Float64s(sorted)
+	sort.Ints(sorted)
 	middle := len(sorted) / 2
-	result.medianDays = sorted[middle]
+	result.medianDays = float64(sorted[middle])
 	if len(sorted)%2 == 0 {
-		result.medianDays = (sorted[middle-1] + sorted[middle]) / 2
+		result.medianDays = float64(sorted[middle-1]+sorted[middle]) / 2
 	}
 	regular := 0
-	for _, gap := range gaps {
+	for _, gap := range sorted {
 		// 间隔同时超过中位数的四倍和四周时视为长休播。
 		// 中位数上下 50% 范围内的间隔视为连续，其余间隔视为异常。
-		if gap > max(28, 4*result.medianDays) {
+		if result.longGap(gap) {
 			result.hiatus++
-		} else if gap >= 0.5*result.medianDays && gap <= 1.5*result.medianDays {
+		} else if float64(gap) >= 0.5*result.medianDays && float64(gap) <= 1.5*result.medianDays {
 			regular++
 		} else {
 			result.irregular++
 		}
 	}
-	result.continuity = float64(regular) / float64(len(gaps))
+	result.continuity = float64(regular) / float64(len(sorted))
 	return result
 }

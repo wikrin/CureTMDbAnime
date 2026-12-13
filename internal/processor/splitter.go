@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -383,15 +382,20 @@ func (ss *SeasonSplitter) performGeneralBangumiSearch(ctx context.Context, tvSho
 	return seriesEntry, nil
 }
 
+type seriesReference struct {
+	*model.SeriesEntry
+	source string
+}
+
 // 按固定的 CureTMDb 和用户配置顺序获取剧集信息
-func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tvShow model.TVShow) (seriesEntry *model.SeriesEntry, err error) {
-	seriesEntry, err = ss.fetchCureTMDbEntry(ctx, tvShow)
+func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tvShow model.TVShow) (*seriesReference, error) {
+	seriesEntry, err := ss.fetchCureTMDbEntry(ctx, tvShow)
 	if metadataBuildAborted(err) {
 		return nil, err
 	}
 	if seriesEntry != nil && err == nil {
 		logger.Info("分季依据选中: tmdbID=%d, 依据=curetmdb", tvShow.ID)
-		return seriesEntry, err
+		return &seriesReference{seriesEntry, "curetmdb"}, nil
 	}
 
 	var failures []error
@@ -446,7 +450,7 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 		}
 		if entry != nil {
 			logger.Info("分季依据选中: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
-			return entry, nil
+			return &seriesReference{entry, referenceName}, nil
 		}
 		logger.Info("分季依据返回空结果: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
 	}
@@ -496,11 +500,27 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 		referenceCounts[season.SeasonNumber] = season.EpisodeCount
 	}
 	logger.Debug("分季集数比较: tmdbID=%d, 原始结构=%v, 参照结构=%v", tmdbID, seasonEpisodeCounts, referenceCounts)
-	hasIncludes := false
+	needsOverride := false
 	for _, season := range seriesEntry.Seasons {
-		hasIncludes = hasIncludes || len(season.Include) > 0
+		needsOverride = needsOverride || len(season.Include) > 0
 	}
-	if !hasIncludes && !seriesEntry.HasInconsistent(seasonEpisodeCounts) {
+	// 已经正确拆季时直接保留上游的后续季。若人工规则还需要改名，
+	// 必须将未覆盖的原始季一起交给分配器，避免重写时丢失。
+	if seriesEntry.source == "curetmdb" && !needsOverride {
+		for _, season := range tvShow.Seasons {
+			if season.SeasonNumber <= 0 {
+				continue
+			}
+			if _, covered := referenceCounts[season.SeasonNumber]; !covered {
+				needsOverride = seriesEntry.Name != nil && (tvShow.Name == nil || *seriesEntry.Name != *tvShow.Name)
+				for _, s := range seriesEntry.Seasons {
+					needsOverride = needsOverride || s.Name != nil
+				}
+				break
+			}
+		}
+	}
+	if !needsOverride && !seriesEntry.HasInconsistent(seasonEpisodeCounts) {
 		logger.Info("保留原始分季结构: tmdbID=%d, 原因=集数未超出参照且无显式映射", tmdbID)
 		return nil, nil
 	}
@@ -544,7 +564,7 @@ func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbI
 }
 
 // 从原始信息和 SeriesEntry 构建 LogicSeries
-func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvShow model.TVShow, series *model.SeriesEntry, params url.Values) (*model.LogicSeries, error) {
+func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvShow model.TVShow, series *seriesReference, params url.Values) (*model.LogicSeries, error) {
 	voteAverage := 0.0
 	if tvShow.VoteAverage != nil {
 		voteAverage = *tvShow.VoteAverage
@@ -717,20 +737,25 @@ func completenessScore(episode map[string]any) int {
 	return score
 }
 
-// 根据播出日期和季度号去重，保留最完整剧集并保持顺序
+// 跨季按播出日期去重。同季一天播出多集时，按各季当天的原始顺序逐一配对。
 func RemoveDuplicateEpisodes(seasons []map[string]any) []map[string]any {
-	// episodesByAirDate: 按 air_date 分组所有剧集
-	episodesByAirDate := make(map[string][]augmentedEpisode)
-
-	// 按 air_date 分组，记录剧集及其原始槽位
+	type airSlot struct {
+		date  string
+		order int
+	}
+	groups := make(map[airSlot][]augmentedEpisode)
+	orders := make(map[string]int)
 	for seasonIdx, season := range seasons {
+		clear(orders)
 		seasonNum := collection.GetInt(season, "season_number")
 		for epIdx, episode := range getEpisodesAsMapSlice(season["episodes"]) {
-			airDate, _ := episode["air_date"].(string)
-			if airDate == "" {
-				continue // 无 air_date 剧集不参与去重
+			date := validEpisodeDate(episode)
+			if date == "" {
+				continue
 			}
-			episodesByAirDate[airDate] = append(episodesByAirDate[airDate], augmentedEpisode{
+			key := airSlot{date, orders[date]}
+			orders[date]++
+			groups[key] = append(groups[key], augmentedEpisode{
 				Episode:           episode,
 				OriginalSeasonIdx: seasonIdx,
 				OriginalEpIdx:     epIdx,
@@ -742,8 +767,7 @@ func RemoveDuplicateEpisodes(seasons []map[string]any) []map[string]any {
 	// 存储需移除的原始槽位索引
 	slotsToRemove := make(map[struct{ SeasonIdx, EpIdx int }]bool)
 
-	// 对每个 air_date 分组进行内容合并和移除标记
-	for _, group := range episodesByAirDate {
+	for _, group := range groups {
 		if len(group) <= 1 {
 			continue // 单个剧集，无需去重
 		}
@@ -767,17 +791,14 @@ func RemoveDuplicateEpisodes(seasons []map[string]any) []map[string]any {
 			continue // 同一 season_number 内的同日剧集不做去重
 		}
 
-		// 备份 keeper 中必须保留的位置字段
-		// 即便内容来自其他剧集，也必须维持 keeper 原始 season/episode/id
-		originalSeasonNumber := keeper.Episode["season_number"]
-		originalEpisodeNumber := keeper.Episode["episode_number"]
-		originalID := keeper.Episode["id"]
-
-		// 用最完整的内容覆盖 keeper，再恢复位置字段
-		maps.Copy(keeper.Episode, bestContent.Episode)
-		keeper.Episode["season_number"] = originalSeasonNumber
-		keeper.Episode["episode_number"] = originalEpisodeNumber
-		keeper.Episode["id"] = originalID
+		// 原始映射和 ID 始终属于最早的槽位，其他字段取更完整的记录。
+		if bestContent.slot() != keeper.slot() {
+			for field, value := range bestContent.Episode {
+				if field != "season_number" && field != "episode_number" && field != "id" {
+					keeper.Episode[field] = value
+				}
+			}
+		}
 
 		// 标记除 keeper 外所有剧集为移除
 		for _, candidate := range group {

@@ -25,7 +25,7 @@ func TestOverflowLogExcludesExplicitIncludes(t *testing.T) {
 				}
 			}
 			vote := 8.0
-			logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, entry, nil)
+			logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, nil)
 			require.NoError(t, err)
 			require.Len(t, logic.Seasons, 1)
 			require.Equal(t, 1, logic.Seasons[0].SeasonNumber)
