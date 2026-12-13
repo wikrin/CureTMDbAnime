@@ -90,13 +90,13 @@ func (s *TVService) applyTVLogicAndTransform(tmdbID int, originalTVShowData map[
 
 	// 如果存在自定义逻辑，则应用
 	if logicSeriesData != nil {
-		logger.Info("开始重写剧集信息: TMDB ID=%d, 剧集名称=%s", tmdbID, *tvShow.Name)
-		if logicSeriesData.Name != nil && *logicSeriesData.Name != *tvShow.Name {
+		logger.Info("开始重写剧集信息: TMDB ID=%d", tmdbID)
+		if logicSeriesData.Name != nil && (tvShow.Name == nil || *logicSeriesData.Name != *tvShow.Name) {
 			tvShow.Name = logicSeriesData.Name
 			logger.Info("剧集名称已重写为: %s", *logicSeriesData.Name)
 		}
 
-		s.remapTVDetailEpisodeReferences(tmdbID, tvShow.Other, logicSeriesData.OrgMap())
+		s.remapTVDetailEpisodeReferences(tmdbID, tvShow.Other, logicSeriesData.OrgMap(tmdbID))
 
 		mergedSeasons := []model.Season{}
 		season0 := s.findSeasonByNumber(tvShow.Seasons, 0)

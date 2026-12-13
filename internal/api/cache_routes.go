@@ -35,7 +35,7 @@ func GetSeriesMappings(ginContext *gin.Context) {
 
 	response := map[string]map[string]model.IntPair{}
 	if cachedLogic := GetLogic(tmdbID); cachedLogic != nil {
-		for source, target := range cachedLogic.OrgMap() {
+		for source, target := range cachedLogic.OrgMap(tmdbID) {
 			seasonKey := strconv.Itoa(source.Season)
 			episodeKey := strconv.Itoa(source.Episode)
 			if _, ok := response[seasonKey]; !ok {

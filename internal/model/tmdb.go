@@ -107,7 +107,9 @@ type TVShow struct {
 func (t *TVShow) SeasonEpisodeCounts() map[int]int {
 	counts := make(map[int]int, len(t.Seasons))
 	for _, item := range t.Seasons {
-		counts[item.SeasonNumber] = int(*item.EpisodeCount)
+		if item.EpisodeCount != nil {
+			counts[item.SeasonNumber] = *item.EpisodeCount
+		}
 	}
 	return counts
 }

@@ -2,7 +2,6 @@ package model
 
 import (
 	"fmt"
-	"maps"
 	"sort"
 
 	"curetmdbanime/internal/collection"
@@ -18,12 +17,16 @@ type LogicSeries struct {
 }
 
 // orgMap 聚合所有季的剧集映射
-func (ls *LogicSeries) OrgMap() map[IntPair]IntPair {
+func (ls *LogicSeries) OrgMap(tmdbID int) map[IntPair]IntPair {
 	result := make(map[IntPair]IntPair)
-
 	for _, season := range ls.Seasons {
-		seasonMap := season.OrgMap()
-		maps.Copy(result, seasonMap)
+		for order, ep := range season.EpisodesMap {
+			// 跨剧引用的原季集号与本剧可能相同，不能覆盖本剧的反向映射。
+			if ep.Type == "tv" && ep.TMDBID != nil && *ep.TMDBID != tmdbID {
+				continue
+			}
+			result[ep.MappingKey()] = IntPair{season.SeasonNumber, order}
+		}
 	}
 
 	return result
@@ -86,28 +89,6 @@ type LogicSeason struct {
 func (ls *LogicSeason) EpisodeCount() *int {
 	count := len(ls.EpisodesMap)
 	return &count
-}
-
-// OrgMap 返回原始剧集到新剧集的映射
-// - 电视剧: (tmdb_季号, tmdb_集号) -> 当前季号, 当前集号
-// - 电影: (-1, tmdbid) -> 当前季号, 当前集号
-func (ls *LogicSeason) OrgMap() map[IntPair]IntPair {
-	offset := 0
-	// 连续集号暂时搁置实现
-	// if useContEps {
-	//     for ep, org := range ls.EpisodesMap {
-	//         if *org.SeasonNumber != 0 && org.EpisodeNumber != nil {
-	//             offset = *org.EpisodeNumber - ep
-	//             break
-	//         }
-	//     }
-	// }
-
-	result := make(map[IntPair]IntPair, len(ls.EpisodesMap))
-	for ep, org := range ls.EpisodesMap {
-		result[org.MappingKey()] = IntPair{ls.SeasonNumber, ep + offset}
-	}
-	return result
 }
 
 // 返回唯一的 EpisodeMap 列表 (基于 season_number, type, tmdbid 去重)

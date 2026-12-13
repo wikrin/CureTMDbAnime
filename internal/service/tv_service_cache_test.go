@@ -87,6 +87,7 @@ func TestTVServiceUsesSnapshotAcrossCacheExpiryAndCrossShowIncludes(t *testing.T
 	require.Equal(t, "local", *season.Episodes[0].Name)
 	require.Equal(t, "cross show", *season.Episodes[1].Name)
 	require.Len(t, snapshot.Seasons[0].EpisodesMap, 2)
+	require.Equal(t, model.IntPair{Season: 3, Episode: 1}, snapshot.OrgMap(987654)[model.IntPair{Season: 1, Episode: 1}])
 	splitter.GetLogicCache().SetDefault("logic_series_987654", logic)
 	episode, err := svc.GetEpisodeDetail(context.Background(), 987654, 3, 2, url.Values{})
 	require.Nil(t, err)

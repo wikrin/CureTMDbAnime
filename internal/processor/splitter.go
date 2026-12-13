@@ -501,22 +501,21 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 	}
 	logger.Debug("分季集数比较: tmdbID=%d, 原始结构=%v, 参照结构=%v", tmdbID, seasonEpisodeCounts, referenceCounts)
 	needsOverride := false
-	for _, season := range seriesEntry.Seasons {
-		needsOverride = needsOverride || len(season.Include) > 0
-	}
-	// 已经正确拆季时直接保留上游的后续季。若人工规则还需要改名，
-	// 必须将未覆盖的原始季一起交给分配器，避免重写时丢失。
-	if seriesEntry.source == "curetmdb" && !needsOverride {
-		for _, season := range tvShow.Seasons {
-			if season.SeasonNumber <= 0 {
+	if seriesEntry.source == "curetmdb" {
+		needsOverride = seriesEntry.Name != nil && (tvShow.Name == nil || *seriesEntry.Name != *tvShow.Name)
+		for _, season := range seriesEntry.Seasons {
+			if len(season.Include) > 0 {
+				needsOverride = true
+				break
+			}
+			if season.Name == nil {
 				continue
 			}
-			if _, covered := referenceCounts[season.SeasonNumber]; !covered {
-				needsOverride = seriesEntry.Name != nil && (tvShow.Name == nil || *seriesEntry.Name != *tvShow.Name)
-				for _, s := range seriesEntry.Seasons {
-					needsOverride = needsOverride || s.Name != nil
+			for _, original := range tvShow.Seasons {
+				if original.SeasonNumber == season.SeasonNumber && (original.Name == nil || *original.Name != *season.Name) {
+					needsOverride = true
+					break
 				}
-				break
 			}
 		}
 	}
@@ -611,15 +610,11 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 		rawSeasons = RemoveDuplicateEpisodes(rawSeasons)
 	}
 
-	RawEps, err := ss.flattenAndSortEpisodes(rawSeasons)
+	rawEps, err := ss.flattenAndSortEpisodes(rawSeasons)
 	if err != nil {
 		return nil, err
 	}
-	cadence := analyzeEpisodeCadence(RawEps)
-	logger.Debug("播出周期诊断: tmdbID=%d, 剧集数=%d, 有效日期=%d, 缺失或无效日期=%d, 间隔中位数=%.1f天, 连续比例=%.0f%%, 长休播=%d, 异常间隔=%d, 同日间隔=%d, 用途=仅诊断", tmdbID, len(RawEps), cadence.dated, cadence.missing, cadence.medianDays, cadence.continuity*100, cadence.hiatus, cadence.irregular, cadence.sameDay)
-
-	// 只有参照条目能定义分季边界，最后一个已知季接收溢出集数；
-	// 即使没有剩余原始剧集，显式引用仍保留指定位置。
+	// 显式引用先占位，包括完全没有自动填充位置的季。
 	mapping := series.EpisodeMapping()
 	missingEps := series.MissingEpisodesBySeason()
 	seasonNumbers := make([]int, 0, len(missingEps))
@@ -641,58 +636,73 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 			}
 		}
 	}
-	referenceCount, referenceTotal := 0, 0
-	for _, season := range series.Seasons {
-		referenceTotal += season.EpisodeCount
-	}
-	for _, missing := range missingEps {
-		referenceCount += len(missing)
-	}
-	seasonIdx := 0
-	allocatedCount, overflowCount := 0, 0
-	for _, ep := range RawEps {
-		seasonNum := collection.GetInt(ep, "season_number")
-		episodeNum := collection.GetInt(ep, "episode_number")
-		rawEpLookup[fmt.Sprintf("S%dE%d", seasonNum, episodeNum)] = ep
-		if included[model.IntPair{Season: seasonNum, Episode: episodeNum}] {
+	last := seasonNumbers[len(seasonNumbers)-1]
+	timeline := seasonTimeline{episodes: rawEps, excluded: included, lastSeason: last}
+	seasonNames := series.SeasonNames()
+	var cuts []seasonCut
+	seasonIdx, overflowCount, tailOrder := 0, 0, 0
+	for i, ep := range rawEps {
+		key := originalKey(ep)
+		rawEpLookup[fmt.Sprintf("S%dE%d", key.Season, key.Episode)] = ep
+		if included[key] {
 			continue
 		}
 		for seasonIdx < len(seasonNumbers)-1 && len(missingEps[seasonNumbers[seasonIdx]]) == 0 {
 			seasonIdx++
+			if len(missingEps[seasonNumbers[seasonIdx]]) > 0 {
+				timeline.priorStarts = append(timeline.priorStarts, i)
+			}
 		}
-		allocatedCount++
 		number := seasonNumbers[seasonIdx]
-		order := 0
+		var order int
 		if missing := missingEps[number]; len(missing) > 0 {
 			order = missing[0]
 			missingEps[number] = missing[1:]
 		} else {
-			overflowCount++
-			order = series.Season(number).EpisodeCount
-			for existing := range mapping[number] {
-				if existing > order {
-					order = existing
+			if overflowCount == 0 {
+				timeline.start = i
+				timeline.cadence = analyzeEpisodeCadence(rawEps)
+				c := timeline.cadence
+				logger.Debug("溢出播出周期: tmdbID=%d, 依据=%s, 有效日期=%d, 缺失日期=%d, 间隔中位数=%.1f天, 连续比例=%.0f%%, 长休播=%d, 异常间隔=%d, 同日间隔=%d", tmdbID, series.source, c.dated, c.missing, c.medianDays, c.continuity*100, c.hiatus, c.irregular, c.sameDay)
+				cuts = ss.supplement(ctx, tvShow, series, &timeline)
+				tailOrder = series.Season(last).EpisodeCount
+				for existing := range mapping[last] {
+					tailOrder = max(tailOrder, existing)
 				}
 			}
-			order++
+			overflowCount++
+			if len(cuts) > 0 && cuts[0].index == i {
+				number++
+				seasonIdx++
+				seasonNumbers = append(seasonNumbers, number)
+				mapping[number] = make(map[int]*model.EpisodeMap)
+				seasonNames[number] = fmt.Sprintf("第 %d 季", number)
+				tailOrder = 0
+				logger.Info("补充分季: tmdbID=%d, 依据=%s, 新增季=%d, 首集=S%dE%d, 间隔=%d天, 预期集数=%d", tmdbID, cuts[0].source, number, key.Season, key.Episode, timeline.cadence.gaps[i], cuts[0].expected)
+				cuts = cuts[1:]
+			}
+			tailOrder++
+			order = tailOrder
 		}
-		mapping[number][order] = &model.EpisodeMap{
-			Order: order, EpisodeNumber: &episodeNum, SeasonNumber: &seasonNum,
-			Type: "tv", TMDBID: &tmdbID,
-		}
+		mapping[number][order] = &model.EpisodeMap{Order: order, EpisodeNumber: &key.Episode, SeasonNumber: &key.Season, Type: "tv", TMDBID: &tmdbID}
 	}
 	if overflowCount > 0 {
-		finalSeason := seasonNumbers[len(seasonNumbers)-1]
-		logger.Info("参照集数不足，剩余剧集保留在最后已知季: tmdbID=%d, 参照总集数=%d, 实际参与分配集数=%d, 溢出集数=%d, 保留季=%d, 该季最终集数=%d, 参照可分配集数=%d", tmdbID, referenceTotal, allocatedCount, overflowCount, finalSeason, len(mapping[finalSeason]), referenceCount)
+		logger.Info("溢出分配完成: tmdbID=%d, 主依据=%s, 溢出集数=%d, 原末季=%d, 最终末季=%d", tmdbID, series.source, overflowCount, last, seasonNumbers[seasonIdx])
 	}
-	seasonNames := series.SeasonNames()
 	for _, number := range seasonNumbers {
+		if len(mapping[number]) == 0 {
+			continue
+		}
 		airDate, posterPath, err := ss.getFirstEpisodeMetadata(ctx, rawEpLookup, mapping[number], params)
 		if err != nil {
 			return nil, err
 		}
 		name := seasonNames[number]
-		logicSeries.AddSeason(&name, &airDate, number, mapping[number], map[string]any{"poster_path": posterPath})
+		meta := map[string]any{}
+		if posterPath != nil {
+			meta["poster_path"] = *posterPath
+		}
+		logicSeries.AddSeason(&name, &airDate, number, mapping[number], meta)
 	}
 
 	return logicSeries, ctx.Err()
