@@ -640,6 +640,7 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	timeline := seasonTimeline{episodes: rawEps, excluded: included, lastSeason: last}
 	seasonNames := series.SeasonNames()
 	var cuts []seasonCut
+	var supplement supplementResult
 	seasonIdx, overflowCount, tailOrder := 0, 0, 0
 	for i, ep := range rawEps {
 		key := originalKey(ep)
@@ -664,7 +665,8 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 				timeline.cadence = analyzeEpisodeCadence(rawEps)
 				c := timeline.cadence
 				logger.Debug("溢出播出周期: tmdbID=%d, 依据=%s, 有效日期=%d, 缺失日期=%d, 间隔中位数=%.1f天, 连续比例=%.0f%%, 长休播=%d, 异常间隔=%d, 同日间隔=%d", tmdbID, series.source, c.dated, c.missing, c.medianDays, c.continuity*100, c.hiatus, c.irregular, c.sameDay)
-				cuts = ss.supplement(ctx, tvShow, series, &timeline)
+				supplement = ss.supplement(ctx, tvShow, series, &timeline)
+				cuts = supplement.cuts
 				tailOrder = series.Season(last).EpisodeCount
 				for existing := range mapping[last] {
 					tailOrder = max(tailOrder, existing)
@@ -705,7 +707,13 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 		logicSeries.AddSeason(&name, &airDate, number, mapping[number], meta)
 	}
 
-	return logicSeries, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if supplement.confirmed > 0 {
+		ss.saveBoundaries(tmdbID, supplement.signature, &timeline, supplement.cuts[:supplement.confirmed])
+	}
+	return logicSeries, nil
 }
 
 // 计算集完整性评分
