@@ -78,6 +78,12 @@ const (
 
 var ForbiddenBangumiPlatforms = collection.NewSet("剧场版", "OVA")
 
+var (
+	bangumiPunctuation   = regexp.MustCompile(RegexPatternPunctuationsSpaces)
+	bangumiChineseNumber = regexp.MustCompile(`^[零一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+$`)
+	bangumiRomanNumber   = regexp.MustCompile(`^[IVXLCDM]+$`)
+)
+
 // 将各种数字字符串转换为整数
 func numberConverter(s string) int {
 	if num, err := strconv.Atoi(s); err == nil {
@@ -96,7 +102,7 @@ func numberConverter(s string) int {
 
 	// 尝试解析中文数字
 	// 扩展正则表达式以匹配“几十几”的模式，例如“二十三”
-	if isChinese := regexp.MustCompile(`^[零一二三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+$`).MatchString(s); isChinese {
+	if bangumiChineseNumber.MatchString(s) {
 		runes := []rune(s)
 		result := 0
 		temp := 0 // 存储当前数字值
@@ -135,7 +141,7 @@ func numberConverter(s string) int {
 	// 尝试解析罗马数字
 	sUpper := strings.ToUpper(s)
 	// 使用 RegexPatternRomanSeason 的字符集来判断是否为罗马数字
-	if isRoman := regexp.MustCompile(`^[IVXLCDM]+$`).MatchString(sUpper); isRoman {
+	if bangumiRomanNumber.MatchString(sUpper) {
 		total := 0
 		prev := 0
 		for i := len(sUpper) - 1; i >= 0; i-- {
@@ -256,9 +262,13 @@ func (b *BangumiAPIClient) Search(ctx context.Context, title string, airDate *st
 
 	start := parsedAirDate.AddDate(0, 0, -SearchDateRangeOffset)
 	end := parsedAirDate.AddDate(0, 0, SearchDateRangeOffset)
+	results, _, err := b.searchSubjects(ctx, title, start, end)
+	return results, err
+}
 
-	re := regexp.MustCompile(RegexPatternPunctuationsSpaces)
-	cleanedTitle := re.ReplaceAllString(title, "")
+// searchSubjects 只查询一页。未覆盖全部结果时，不能把未命中缓存为确定的空结果。
+func (b *BangumiAPIClient) searchSubjects(ctx context.Context, title string, start, end time.Time) ([]map[string]any, bool, error) {
+	cleanedTitle := bangumiPunctuation.ReplaceAllString(title, "")
 
 	jsonBody := map[string]any{
 		BangumiSearchKeyword: cleanedTitle,
@@ -276,21 +286,21 @@ func (b *BangumiAPIClient) Search(ctx context.Context, title string, airDate *st
 		} else {
 			logger.Error("Bangumi API 请求错误: %v", err)
 		}
-		return nil, fmt.Errorf("搜索: 调用 Bangumi API 搜索 '%s' 失败: %w", title, err)
+		return nil, false, fmt.Errorf("搜索: 调用 Bangumi API 搜索 '%s' 失败: %w", title, err)
 	}
 
 	if resp == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	respMap, ok := resp.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("搜索响应格式错误: 预期为 map[string]any, 实际为 %T", resp)
+		return nil, false, fmt.Errorf("搜索响应格式错误: 预期为 map[string]any, 实际为 %T", resp)
 	}
 
 	data, ok := respMap[BangumiResponseDataKey].([]any)
 	if !ok {
-		return nil, fmt.Errorf("搜索响应中 'data' 字段格式错误: 预期为 []any, 实际为 %T", respMap[BangumiResponseDataKey])
+		return nil, false, fmt.Errorf("搜索响应中 'data' 字段格式错误: 预期为 []any, 实际为 %T", respMap[BangumiResponseDataKey])
 	}
 
 	var results []map[string]any
@@ -298,10 +308,10 @@ func (b *BangumiAPIClient) Search(ctx context.Context, title string, airDate *st
 		if m, isMap := item.(map[string]any); isMap {
 			results = append(results, m)
 		} else {
-			return nil, fmt.Errorf("搜索响应中的数据项格式错误: 预期为 map[string]any, 实际为 %T", item)
+			return nil, false, fmt.Errorf("搜索响应中的数据项格式错误: 预期为 map[string]any, 实际为 %T", item)
 		}
 	}
-	return results, nil
+	return results, collection.GetInt(respMap, "total") <= len(results), nil
 }
 
 // 获取条目的详细信息
