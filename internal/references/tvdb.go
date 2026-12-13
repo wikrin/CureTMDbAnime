@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/patrickmn/go-cache"
@@ -37,7 +36,7 @@ type TVDBClient struct {
 	apiKey    string
 	cache     *cache.Cache
 
-	tokenMu  sync.Mutex
+	tokenMu  chan struct{}
 	token    string
 	tokenExp time.Time
 }
@@ -57,7 +56,19 @@ func NewTVDBClient() *TVDBClient {
 		baseURL:   baseURL,
 		apiKey:    apiKey,
 		cache:     cache.New(TVDBCacheTTL, 10*time.Minute),
+		tokenMu:   make(chan struct{}, 1),
 	}
+}
+
+func tvdbSeriesCacheKey(tvdbID int) string {
+	return "tvdb_series_" + strconv.Itoa(tvdbID)
+}
+
+// CachedSeriesEpisodes 只读取完整分页的缓存，返回的条目由调用方只读共享。
+func (t *TVDBClient) CachedSeriesEpisodes(tvdbID int) *model.SeriesEntry {
+	cached, _ := t.cache.Get(tvdbSeriesCacheKey(tvdbID))
+	entry, _ := cached.(*model.SeriesEntry)
+	return entry
 }
 
 func (t *TVDBClient) GetSeriesEpisodes(ctx context.Context, tvdbID int) (*model.SeriesEntry, error) {
@@ -65,12 +76,9 @@ func (t *TVDBClient) GetSeriesEpisodes(ctx context.Context, tvdbID int) (*model.
 		return nil, nil
 	}
 
-	cacheKey := fmt.Sprintf("tvdb_series_%d", tvdbID)
-	if cached, found := t.cache.Get(cacheKey); found {
-		if entry, ok := cached.(*model.SeriesEntry); ok {
-			logger.Debug("%d 数据命中缓存", tvdbID)
-			return entry, nil
-		}
+	if entry := t.CachedSeriesEpisodes(tvdbID); entry != nil {
+		logger.Debug("%d 数据命中缓存", tvdbID)
+		return entry, nil
 	}
 
 	entry, err := t.fetchSeriesEntry(ctx, tvdbID)
@@ -83,7 +91,7 @@ func (t *TVDBClient) GetSeriesEpisodes(ctx context.Context, tvdbID int) (*model.
 		return nil, err
 	}
 	if entry != nil {
-		t.cache.Set(cacheKey, entry, cache.DefaultExpiration)
+		t.cache.SetDefault(tvdbSeriesCacheKey(tvdbID), entry)
 		logger.Debug("%d，解析出 %d 个季度，已缓存", tvdbID, len(entry.Seasons))
 	}
 	return entry, nil
@@ -161,6 +169,10 @@ func (t *TVDBClient) fetchSeriesEntry(ctx context.Context, seriesID int) (*model
 					SeasonNumber: seasonNumber,
 				}
 				seasons[seasonNumber] = season
+			}
+			if episodeNumber == 1 {
+				season.HasFirstEpisode = true
+				season.FirstAirDate, _ = episode["aired"].(string)
 			}
 			// 采用最大集号保留编号空缺，
 			// 不能因记录缺号就认定该季集数更少。
@@ -328,8 +340,15 @@ func (t *TVDBClient) doJSON(ctx context.Context, method, endpoint string, body a
 }
 
 func (t *TVDBClient) getToken(ctx context.Context) (string, error) {
-	t.tokenMu.Lock()
-	defer t.tokenMu.Unlock()
+	select {
+	case t.tokenMu <- struct{}{}:
+		defer func() { <-t.tokenMu }()
+	case <-ctx.Done():
+		if ctx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("%w: %w", net.ErrMetadataTimeout, ctx.Err())
+		}
+		return "", ctx.Err()
+	}
 	if t.token != "" && time.Now().Add(TVDBTokenRefreshAhead).Before(t.tokenExp) {
 		return t.token, nil
 	}

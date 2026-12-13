@@ -46,6 +46,23 @@ func metadataEnabled(ctx context.Context) bool {
 	return enabled
 }
 
+type supplementBudgetKey struct{}
+
+// WithSupplementBudget 限制可选补充查询的总耗时和跨来源的 HTTP 请求数。
+// 子查询共用同一份预算，包括登录、翻页和重定向。
+func WithSupplementBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Value(supplementBudgetKey{}) == nil {
+		ctx = context.WithValue(ctx, supplementBudgetKey{}, make(chan struct{}, 2))
+	}
+	return context.WithTimeout(ctx, 3*time.Second)
+}
+
+// SupplementExhausted 判断补充查询是否已取消、超时或用尽请求次数。
+func SupplementExhausted(ctx context.Context) bool {
+	budget, _ := ctx.Value(supplementBudgetKey{}).(chan struct{})
+	return ctx.Err() != nil || budget != nil && len(budget) == cap(budget)
+}
+
 var metadataSources = map[MetadataSource]*metadataGate{
 	MetadataSourceTMDB:    newMetadataGate(4),
 	MetadataSourceTVDB:    newMetadataGate(2),
@@ -180,13 +197,31 @@ type metadataTransport struct {
 }
 
 func (t *metadataTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	budget, _ := ctx.Value(supplementBudgetKey{}).(chan struct{})
+	if budget != nil {
+		select {
+		case budget <- struct{}{}:
+		default:
+			if req.Body != nil {
+				req.Body.Close()
+			}
+			return nil, fmt.Errorf("%w: 补充查询请求次数已用尽", ErrMetadataBusy)
+		}
+	}
 	gate := metadataSources[t.source]
-	if gate == nil || !metadataEnabled(req.Context()) {
+	if gate == nil || budget == nil && !metadataEnabled(ctx) {
 		return t.base.RoundTrip(req)
 	}
 	started := time.Now()
-	release, err := gate.acquire(req.Context())
+	release, err := gate.acquire(ctx)
 	if err != nil {
+		if budget != nil {
+			<-budget // 未通过共享配额准入，没有发起 HTTP 请求。
+		}
+		if req.Body != nil {
+			req.Body.Close()
+		}
 		if req.Context().Err() == nil {
 			reason := "冷却期内"
 			if errors.Is(err, ErrMetadataTimeout) {

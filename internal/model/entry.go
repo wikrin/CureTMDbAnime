@@ -45,6 +45,8 @@ type SeasonEntry struct {
 	Name                  *string         `mapstructure:"name,omitempty"`    // 季名称
 	EpisodeCount          int             `mapstructure:"episode_count"`     // 剧集总数
 	EpisodeCountEstimated bool            `mapstructure:"-" json:"-"`        // 是否使用了 Bangumi 默认集数估计
+	FirstAirDate          string          `mapstructure:"-" json:"-"`        // TVDB 第 1 集的播出日期
+	HasFirstEpisode       bool            `mapstructure:"-" json:"-"`        // TVDB 是否有第 1 集记录
 	SeasonNumber          int             `mapstructure:"season_number"`     // 季编号
 	Include               []*IncludeEntry `mapstructure:"include,omitempty"` // 包含的剧集范围
 }

@@ -2,6 +2,7 @@ package references
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"curetmdbanime/internal/config"
+	"curetmdbanime/internal/net"
 )
 
 func TestTVDBClientGetSeriesEpisodes(t *testing.T) {
@@ -110,6 +113,115 @@ func TestTVDBClientGetSeriesEpisodesPaginatesAndDeduplicates(t *testing.T) {
 	defer pagesMu.Unlock()
 	if pages["0"] != 1 || pages["1"] != 1 {
 		t.Fatalf("pages requested = %#v, want one request for pages 0 and 1", pages)
+	}
+}
+
+func TestTVDBSupplementBudgetLoginPaginationAndCache(t *testing.T) {
+	var logins, pages atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			logins.Add(1)
+			w.Write([]byte(`{"data":{"token":"test-token"}}`))
+			return
+		}
+		pages.Add(1)
+		switch r.URL.Query().Get("page") {
+		case "0":
+			w.Write([]byte(`{"data":{"episodes":[
+ 				{"seasonNumber":1,"number":5,"aired":"2026-02-02"},
+ 				{"seasonNumber":2,"number":3,"aired":"2026-04-03"},
+ 				{"seasonNumber":3,"number":1,"aired":null}
+ 			]},"links":{"next":1}}`))
+		case "1":
+			w.Write([]byte(`{"data":{"episodes":[
+ 				{"seasonNumber":1,"number":1,"aired":"2026-01-05"},
+ 				{"seasonNumber":3,"number":2,"aired":"2026-07-10"}
+ 			]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := configureTVDBTestClient(t, server)
+	primary := net.WithMetadataBudget(context.Background())
+	cold, cancel := net.WithSupplementBudget(primary)
+	defer cancel()
+	if entry, err := client.GetSeriesEpisodes(cold, 456); entry != nil || !net.IsMetadataBusy(err) || !net.SupplementExhausted(cold) {
+		t.Fatalf("login and first page should exhaust budget: entry=%v, err=%v", entry, err)
+	}
+	if client.CachedSeriesEpisodes(456) != nil || logins.Load() != 1 || pages.Load() != 1 {
+		t.Fatalf("incomplete pagination cached or retried: logins=%d pages=%d", logins.Load(), pages.Load())
+	}
+	warm, stop := net.WithSupplementBudget(primary)
+	defer stop()
+	entry, err := client.GetSeriesEpisodes(warm, 456)
+	if err != nil || entry == nil || !net.SupplementExhausted(warm) {
+		t.Fatalf("two pages with cached token: entry=%v, err=%v", entry, err)
+	}
+	if s := entry.Season(1); s == nil || !s.HasFirstEpisode || s.FirstAirDate != "2026-01-05" || s.EpisodeCount != 5 {
+		t.Fatalf("episode 1 on later page: %+v", s)
+	}
+	if s := entry.Season(2); s == nil || s.HasFirstEpisode || s.FirstAirDate != "" || s.EpisodeCount != 3 {
+		t.Fatalf("missing episode 1: %+v", s)
+	}
+	if s := entry.Season(3); s == nil || !s.HasFirstEpisode || s.FirstAirDate != "" || s.EpisodeCount != 2 {
+		t.Fatalf("episode 1 without air date: %+v", s)
+	}
+	if cached, err := client.GetSeriesEpisodes(warm, 456); err != nil || cached == nil || client.CachedSeriesEpisodes(456) == nil {
+		t.Fatalf("cache unavailable after budget exhaustion: entry=%v, err=%v", cached, err)
+	}
+	if logins.Load() != 1 || pages.Load() != 3 {
+		t.Fatalf("unexpected requests: logins=%d pages=%d", logins.Load(), pages.Load())
+	}
+}
+
+func TestTVDBSupplementTokenWaitHonorsDeadline(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			close(started)
+			<-release
+			w.Write([]byte(`{"data":{"token":"test-token"}}`))
+			return
+		}
+		w.Write([]byte(`{"data":{"episodes":[{"seasonNumber":1,"number":1}]}}`))
+	}))
+	defer server.Close()
+	client := configureTVDBTestClient(t, server)
+	primary := net.WithMetadataBudget(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, err := client.GetSeriesEpisodes(primary, 456)
+		first <- err
+	}()
+	defer func() {
+		close(release)
+		if err := <-first; err != nil {
+			t.Errorf("primary login: %v", err)
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("primary login did not start")
+	}
+	parent, cancel := context.WithTimeout(primary, 20*time.Millisecond)
+	defer cancel()
+	ctx, stop := net.WithSupplementBudget(parent)
+	defer stop()
+	second := make(chan error, 1)
+	go func() {
+		_, err := client.GetSeriesEpisodes(ctx, 789)
+		second <- err
+	}()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.DeadlineExceeded) || !net.SupplementExhausted(ctx) {
+			t.Fatalf("token wait: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("supplement blocked on primary login after deadline")
 	}
 }
 

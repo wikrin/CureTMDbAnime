@@ -190,6 +190,43 @@ func TestMetadataBypassAndSameCustomHostClassification(t *testing.T) {
 	}
 }
 
+func TestSupplementBudgetSharesRequestsAcrossSourcesAndRedirects(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+	primary := WithMetadataBudget(context.Background())
+	started := time.Now()
+	ctx, cancel := WithSupplementBudget(primary)
+	defer cancel()
+	if deadline, ok := ctx.Deadline(); !ok || deadline.Before(started.Add(3*time.Second)) || deadline.After(time.Now().Add(3*time.Second)) {
+		t.Fatalf("supplement deadline = %v, want three seconds from start", deadline)
+	}
+	request := func(ctx context.Context, source MetadataSource, path string) error {
+		client := NewAPIClient(ClientOptions{MetadataSource: source})
+		_, err := client.DoRequest(ctx, http.MethodGet, server.URL, path, nil, nil, nil)
+		return err
+	}
+	if err := request(ctx, MetadataSourceTMDB, "/first"); err != nil || SupplementExhausted(ctx) {
+		t.Fatalf("first request: %v, exhausted=%t", err, SupplementExhausted(ctx))
+	}
+	if err := request(ctx, MetadataSourceBangumi, "/redirect"); !IsMetadataBusy(err) || !SupplementExhausted(ctx) {
+		t.Fatalf("redirect: %v, exhausted=%t", err, SupplementExhausted(ctx))
+	}
+	if err := request(ctx, MetadataSourceTVDB, "/third"); !IsMetadataBusy(err) || hits.Load() != 2 {
+		t.Fatalf("exhausted request: %v, upstream hits=%d", err, hits.Load())
+	}
+	if err := request(primary, MetadataSourceTVDB, "/primary"); err != nil || hits.Load() != 3 {
+		t.Fatalf("primary request: %v, upstream hits=%d", err, hits.Load())
+	}
+}
+
 func TestMetadataResponseBodyAndFailureRelease(t *testing.T) {
 	gate := metadataSources[MetadataSourceTMDB]
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
