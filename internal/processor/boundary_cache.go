@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"curetmdbanime/internal/collection"
@@ -19,11 +21,13 @@ import (
 const boundaryTTL = 7 * 24 * time.Hour
 
 type boundaryRecord struct {
-	Episode  model.IntPair `json:"episode"`
-	ID       int           `json:"id"`
-	Date     string        `json:"date"`
-	Source   string        `json:"source"`
-	Expected int           `json:"expected"`
+	Episode      model.IntPair `json:"episode"`
+	ID           int           `json:"id"`
+	Date         string        `json:"date"`
+	Source       string        `json:"source"`
+	SourceSeason int           `json:"source_season"`
+	Expected     int           `json:"expected"`
+	Expires      time.Time     `json:"expires,omitzero"` // 未指定时沿用整份记录的到期时间。
 }
 
 type boundaryHistory struct {
@@ -38,8 +42,62 @@ func ruleSignature(ref *seriesReference, show model.TVShow) [32]byte {
 	return sha256.Sum256(data)
 }
 
+func boundaryDir() string {
+	return filepath.Join(config.AppSettings.DataDir, "boundaries")
+}
+
 func boundaryPath(id int) string {
-	return filepath.Join(config.AppSettings.DataDir, "boundaries", fmt.Sprintf("%d.json", id))
+	return filepath.Join(boundaryDir(), strconv.Itoa(id)+".json")
+}
+
+// PruneExpiredBoundaries 在服务启动时清理整份已到期的季首缓存。
+func PruneExpiredBoundaries() {
+	if config.AppSettings.DataDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(boundaryDir())
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Warn("扫描季首缓存目录失败: %v", err)
+		}
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		stem, ok := strings.CutSuffix(entry.Name(), ".json")
+		if !ok || !entry.Type().IsRegular() {
+			continue
+		}
+		id, err := strconv.Atoi(stem)
+		if err != nil || id <= 0 || strconv.Itoa(id) != stem {
+			continue
+		}
+		expires := readBoundaryFile(id).Expires
+		if !expires.IsZero() && !now.Before(expires) {
+			removeBoundaryFile(id)
+		}
+	}
+}
+
+func readBoundaryFile(id int) boundaryHistory {
+	var h boundaryHistory
+	buf, err := os.ReadFile(boundaryPath(id))
+	if err == nil {
+		err = json.Unmarshal(buf, &h)
+	}
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Warn("读取季首记录失败: tmdbID=%d, 原因=%v", id, err)
+		}
+		return boundaryHistory{}
+	}
+	return h
+}
+
+func removeBoundaryFile(id int) {
+	if err := os.Remove(boundaryPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		logger.Warn("删除季首记录失败: tmdbID=%d, 原因=%v", id, err)
+	}
 }
 
 func (ss *SeasonSplitter) loadBoundaries(id int, signature [32]byte, t *seasonTimeline) ([]seasonCut, time.Time) {
@@ -48,24 +106,29 @@ func (ss *SeasonSplitter) loadBoundaries(id int, signature [32]byte, t *seasonTi
 	if cached, ok := ss.GetLogicCache().Get(key); ok {
 		h = cached.(boundaryHistory)
 	} else if config.AppSettings.DataDir != "" {
-		buf, err := os.ReadFile(boundaryPath(id))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, time.Time{}
-		}
-		if err == nil {
-			err = json.Unmarshal(buf, &h)
-		}
-		if err != nil {
-			logger.Warn("读取季首记录失败: tmdbID=%d, 原因=%v", id, err)
-			return nil, time.Time{}
-		}
+		h = readBoundaryFile(id)
 	}
-	if h.Rules != signature || !time.Now().Before(h.Expires) {
+	now := time.Now()
+	if h.Rules != signature || !now.Before(h.Expires) {
 		return nil, time.Time{}
 	}
 	var cuts []seasonCut
+	earliest := h.Expires
 	next := t.start
 	for _, record := range h.Starts {
+		if record.SourceSeason <= 0 {
+			return nil, time.Time{}
+		}
+		expires := record.Expires
+		if expires.IsZero() {
+			expires = h.Expires
+		}
+		if expires.Before(earliest) {
+			earliest = expires
+		}
+		if !now.Before(expires) {
+			continue
+		}
 		i := slices.IndexFunc(t.episodes[next:], func(ep map[string]any) bool { return originalKey(ep) == record.Episode })
 		if i < 0 {
 			break
@@ -75,19 +138,42 @@ func (ss *SeasonSplitter) loadBoundaries(id int, signature [32]byte, t *seasonTi
 		if t.excluded[record.Episode] || record.ID != collection.GetInt(current, "id") || record.Date != validEpisodeDate(current) {
 			break
 		}
-		cuts = append(cuts, seasonCut{i, record.Source, record.Expected})
+		cuts = append(cuts, seasonCut{index: i, source: record.Source, sourceSeason: record.SourceSeason, expected: record.Expected, expires: expires})
 		next = i + 1
 	}
-	return cuts, h.Expires
+	return cuts, earliest
 }
 
-func (ss *SeasonSplitter) saveBoundaries(id int, signature [32]byte, t *seasonTimeline, cuts []seasonCut) {
-	h := boundaryHistory{Rules: signature, Expires: time.Now().Add(boundaryTTL)}
-	for _, cut := range cuts {
+func (t *seasonTimeline) boundaryHistory(signature [32]byte, cuts []seasonCut) *boundaryHistory {
+	h := &boundaryHistory{Rules: signature, Starts: make([]boundaryRecord, len(cuts))}
+	renewed := time.Now().Add(boundaryTTL)
+	for i, cut := range cuts {
 		ep := t.episodes[cut.index]
-		h.Starts = append(h.Starts, boundaryRecord{originalKey(ep), collection.GetInt(ep, "id"), validEpisodeDate(ep), cut.source, cut.expected})
+		expires := cut.expires
+		if expires.IsZero() {
+			expires = renewed
+		}
+		if expires.After(h.Expires) {
+			h.Expires = expires
+		}
+		h.Starts[i] = boundaryRecord{
+			Episode: originalKey(ep), ID: collection.GetInt(ep, "id"), Date: validEpisodeDate(ep),
+			Source: cut.source, SourceSeason: cut.sourceSeason, Expected: cut.expected, Expires: cut.expires,
+		}
 	}
-	ss.GetLogicCache().Set(fmt.Sprintf("season_starts_%d", id), h, boundaryTTL)
+	return h
+}
+
+func (ss *SeasonSplitter) saveBoundaries(id int, h boundaryHistory) {
+	key := fmt.Sprintf("season_starts_%d", id)
+	if len(h.Starts) == 0 {
+		ss.GetLogicCache().Delete(key)
+		if config.AppSettings.DataDir != "" {
+			removeBoundaryFile(id)
+		}
+		return
+	}
+	ss.GetLogicCache().Set(key, h, time.Until(h.Expires))
 	if config.AppSettings.DataDir == "" {
 		return
 	}

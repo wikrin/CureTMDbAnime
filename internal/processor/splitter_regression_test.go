@@ -77,7 +77,9 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 		case "/3/tv/7/season/0":
 			_ = json.NewEncoder(w).Encode(rawTestSeason(0, 1))
 		case "/3/tv/7/season/1":
-			_ = json.NewEncoder(w).Encode(rawTestSeason(1, 2))
+			season := rawTestSeason(1, 2)
+			season["episodes"].([]map[string]any)[0]["still_path"] = "/local.jpg"
+			_ = json.NewEncoder(w).Encode(season)
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -89,12 +91,16 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 		{SeasonNumber: 2, EpisodeCount: 1, Include: []*model.IncludeEntry{{Order: 1, EpisodeNumber: &one, SeasonNumber: &one, TMDBID: &other, Count: 1, Type: "tv"}}},
 		{SeasonNumber: 4, EpisodeCount: 1},
 	}}
-	vote := 8.0
-	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
+	poster := "/show.jpg"
+	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{PosterPath: &poster, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
 	require.NoError(t, err)
 	require.Len(t, logic.Seasons, 3)
 	require.Equal(t, 0, logic.Seasons[0].EpisodesMap[1].SeasonNum())
 	require.Equal(t, 99, *logic.Seasons[1].EpisodesMap[1].TMDBID)
+	require.Equal(t, poster, *logic.Seasons[1].PosterPath)
+	require.Empty(t, *logic.Seasons[1].AirDate)
+	require.Equal(t, "/local.jpg", *logic.Seasons[2].PosterPath)
+	require.Equal(t, "2024-01-01", *logic.Seasons[2].AirDate)
 	require.Len(t, logic.Seasons[2].EpisodesMap, 2)
 	require.Equal(t, 2, logic.Seasons[2].EpisodesMap[2].EpisodeNum())
 }

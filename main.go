@@ -14,6 +14,7 @@ import (
 	"curetmdbanime/internal/cli"
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/logger"
+	"curetmdbanime/internal/processor"
 )
 
 func main() {
@@ -38,6 +39,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "关闭持久化日志失败: %v\n", err)
 		}
 	}()
+
+	processor.PruneExpiredBoundaries()
 
 	// 监听系统退出信号，收到中断时优雅关闭
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

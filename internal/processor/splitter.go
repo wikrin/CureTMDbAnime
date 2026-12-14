@@ -695,7 +695,7 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 		if len(mapping[number]) == 0 {
 			continue
 		}
-		airDate, posterPath, err := ss.getFirstEpisodeMetadata(ctx, rawEpLookup, mapping[number], params)
+		airDate, posterPath, err := ss.getFirstEpisodeMetadata(ctx, tmdbID, rawEpLookup, mapping[number], params)
 		if err != nil {
 			return nil, err
 		}
@@ -710,8 +710,8 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if supplement.confirmed > 0 {
-		ss.saveBoundaries(tmdbID, supplement.signature, &timeline, supplement.cuts[:supplement.confirmed])
+	if supplement.history != nil {
+		ss.saveBoundaries(tmdbID, *supplement.history)
 	}
 	return logicSeries, nil
 }
@@ -910,7 +910,7 @@ func (ss *SeasonSplitter) flattenAndSortEpisodes(rawSeasons []map[string]any) ([
 	return allEpisodes, nil
 }
 
-func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, rawEpLookup map[string]map[string]any,
+func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, tmdbID int, rawEpLookup map[string]map[string]any,
 	epMap map[int]*model.EpisodeMap, params url.Values) (airDate string, posterPath *string, err error) {
 	if len(epMap) == 0 {
 		return "", nil, nil
@@ -934,7 +934,10 @@ func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, rawEpLook
 		return ss.getMovieMetadata(ctx, *firstEpMap.TMDBID, params)
 	}
 
-	// 处理剧集类型
+	// 索引只包含本剧。跨剧季首沿用剧级海报，避免借用同编号集的日期和剧照。
+	if firstEpMap.TMDBID != nil && *firstEpMap.TMDBID != tmdbID {
+		return "", nil, nil
+	}
 	airDate, posterPath = ss.getEpisodeMetadata(rawEpLookup, firstEpMap)
 	return airDate, posterPath, nil
 }

@@ -14,9 +14,8 @@ import (
 
 // 只持久化外部确认的边界。原始季和休播推断每次从本次 TMDB 响应计算。
 type supplementResult struct {
-	cuts      []seasonCut
-	signature [32]byte
-	confirmed int
+	cuts    []seasonCut
+	history *boundaryHistory
 }
 
 func (ss *SeasonSplitter) supplement(ctx context.Context, show model.TVShow, primary *seriesReference, t *seasonTimeline) supplementResult {
@@ -27,22 +26,48 @@ func (ss *SeasonSplitter) supplement(ctx context.Context, show model.TVShow, pri
 	previous, expires := ss.loadBoundaries(show.ID, sig, t)
 	// 每天最多主动复核一次已覆盖区间；新剧集超出预期范围仍可触发补查。
 	if len(previous) > 0 && time.Until(expires) > boundaryTTL-24*time.Hour && !t.needsLookup(previous) {
-		return supplementResult{cuts: t.localCuts(primary, previous, nil), signature: sig}
+		return supplementResult{cuts: t.localCuts(primary, previous, nil)}
 	}
 	fresh, continued := ss.lookupStarts(ctx, show, primary, t)
-	confirmed := len(fresh)
-	if len(previous) > 0 {
-		// 只有再次确认原边界，才用本次数据延长其有效期。首集改变以新证据为准。
-		if len(fresh) == 0 && !continued[previous[0].index] {
-			fresh = previous
-		} else if len(fresh) > 0 && len(fresh) < len(previous) && fresh[0].index == previous[0].index {
-			fresh = extendCuts(fresh, previous, continued)
-			if len(fresh) > confirmed {
-				confirmed = 0
-			}
-		}
+	cuts := mergeBoundaryHistory(previous, fresh, continued)
+	var history *boundaryHistory
+	if len(fresh) > 0 || len(cuts) != len(previous) {
+		history = t.boundaryHistory(sig, cuts)
 	}
-	return supplementResult{cuts: t.localCuts(primary, fresh, continued), signature: sig, confirmed: confirmed}
+	return supplementResult{cuts: t.localCuts(primary, cuts, continued), history: history}
+}
+
+// 新证据优先。历史季首只能填入本次未覆盖的区间，不能恢复已修正或明确续播的位置。
+func mergeBoundaryHistory(previous, fresh []seasonCut, continued map[int]bool) []seasonCut {
+	if len(previous) == 0 {
+		return fresh
+	}
+	if len(fresh) == 0 {
+		return slices.DeleteFunc(previous, func(c seasonCut) bool { return continued[c.index] })
+	}
+	merged := make([]seasonCut, 0, len(previous)+len(fresh))
+	i := 0
+	for _, old := range previous {
+		if continued[old.index] {
+			continue
+		}
+		for i < len(fresh) && fresh[i].index <= old.index {
+			merged = append(merged, fresh[i])
+			i++
+		}
+		if i > 0 && !fresh[i-1].precedes(old) || i < len(fresh) && !old.precedes(fresh[i]) {
+			continue
+		}
+		merged = append(merged, old)
+	}
+	return append(merged, fresh[i:]...)
+}
+
+func (c seasonCut) precedes(next seasonCut) bool {
+	if c.index+max(1, c.expected) > next.index {
+		return false
+	}
+	return c.source != next.source || c.sourceSeason < next.sourceSeason
 }
 
 // 优先读取其他来源已有的完整缓存，再对未覆盖部分按用户优先级补查。

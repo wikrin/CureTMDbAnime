@@ -33,9 +33,11 @@ func (t *seasonTimeline) originalStart(i int) bool {
 }
 
 type seasonCut struct {
-	index    int
-	source   string
-	expected int
+	index        int
+	source       string
+	sourceSeason int // 仅比较同一来源的季首，不能直接作为输出季号。
+	expected     int
+	expires      time.Time // 复用的历史记录保留原到期时间。
 }
 
 // 只把唯一对应的首播日（允许跨时区相差一天）当成外部边界。
@@ -99,7 +101,7 @@ func (t *seasonTimeline) tvdbCuts(entry *model.SeriesEntry) []seasonCut {
 			if len(result) > 0 && index <= result[len(result)-1].index {
 				break
 			}
-			result = append(result, seasonCut{index, "tvdb", count})
+			result = append(result, seasonCut{index: index, source: "tvdb", sourceSeason: n, expected: count})
 		}
 		if index >= 0 {
 			offset = index
@@ -136,7 +138,7 @@ func (t *seasonTimeline) bangumiCuts(hints []references.SeasonHint) ([]seasonCut
 				continued[i] = true
 			}
 			if hint.Number == t.lastSeason+len(result)+1 {
-				result = append(result, seasonCut{i, "bangumi", hint.Count})
+				result = append(result, seasonCut{index: i, source: "bangumi", sourceSeason: hint.Number, expected: hint.Count})
 			}
 		}
 	}
@@ -216,9 +218,9 @@ func (t *seasonTimeline) localCuts(ref *seriesReference, cuts []seasonCut, conti
 		}
 		switch {
 		case t.originalStart(i):
-			cuts = append(cuts, seasonCut{i, "tmdb", 0})
+			cuts = append(cuts, seasonCut{index: i, source: "tmdb"})
 		case len(cuts) == 0 && t.strongHiatus(i, ref):
-			cuts = append(cuts, seasonCut{i, "cadence", 0})
+			cuts = append(cuts, seasonCut{index: i, source: "cadence"})
 		}
 	}
 	return cuts
