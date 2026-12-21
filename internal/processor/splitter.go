@@ -283,12 +283,6 @@ func (ss *SeasonSplitter) fetchCureTMDbEntry(ctx context.Context, tvShow model.T
 	return &entry, nil
 }
 
-// 从 Bangumi API 获取剧集信息
-func (ss *SeasonSplitter) fetchBangumiEntry(ctx context.Context, tvShow model.TVShow) (*model.SeriesEntry, error) {
-	// 通用搜索逻辑
-	return ss.performGeneralBangumiSearch(ctx, tvShow)
-}
-
 // 处理季数为2时的特殊逻辑
 // 返回: shouldSkip (是否跳过后续处理), err (错误信息)
 func (ss *SeasonSplitter) handleTwoSeasonsCheck(ctx context.Context, tvShow model.TVShow) (bool, error) {
@@ -354,13 +348,8 @@ func (ss *SeasonSplitter) handleTwoSeasonsCheck(ctx context.Context, tvShow mode
 }
 
 // 执行通用的 Bangumi 搜索并获取季信息
-func (ss *SeasonSplitter) performGeneralBangumiSearch(ctx context.Context, tvShow model.TVShow) (*model.SeriesEntry, error) {
-	var airDateStr *string
-	if tvShow.FirstAirDate != nil {
-		airDateStr = tvShow.FirstAirDate
-	}
-
-	bangumiItems, err := ss.bangumiAPI.Search(ctx, *tvShow.OriginalName, airDateStr)
+func (ss *SeasonSplitter) fetchBangumiEntry(ctx context.Context, tvShow model.TVShow) (*model.SeriesEntry, error) {
+	bangumiItems, err := ss.bangumiAPI.Search(ctx, *tvShow.OriginalName, tvShow.FirstAirDate)
 	if err != nil {
 		if net.IsMetadataBusy(err) {
 			logger.Debug("Bangumi API 通用搜索季信息 (seasonCount < 3) 失败: %v", err)
@@ -387,9 +376,56 @@ type seriesReference struct {
 	source string
 }
 
+// 自动参照返回 stop 时，跳过后续来源并保留原始分季。
+type referenceSource func(context.Context, model.TVShow) (entry *model.SeriesEntry, stop bool, err error)
+
+type bangumiReferenceSource struct {
+	checkTwoSeasons func(context.Context, model.TVShow) (bool, error)
+	fetch           func(context.Context, model.TVShow) (*model.SeriesEntry, error)
+}
+
+func (source bangumiReferenceSource) lookup(ctx context.Context, tvShow model.TVShow) (*model.SeriesEntry, bool, error) {
+	var checkErr error
+	if tvShow.ValidSeasonCount() == 2 {
+		shouldSkip, err := source.checkTwoSeasons(ctx, tvShow)
+		if err != nil {
+			if metadataBuildAborted(err) {
+				return nil, false, err
+			}
+			checkErr = err
+			logger.Warn("分季依据 bangumi 2季特殊检查失败，继续通用查询: %v", err)
+		} else if shouldSkip {
+			return nil, true, nil
+		}
+	}
+	entry, fetchErr := source.fetch(ctx, tvShow)
+	if checkErr != nil {
+		if entry != nil && fetchErr == nil {
+			return entry, false, nil
+		}
+		return nil, false, errors.Join(checkErr, fetchErr)
+	}
+	return entry, false, fetchErr
+}
+
 // 按固定的 CureTMDb 和用户配置顺序获取剧集信息
 func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tvShow model.TVShow) (*seriesReference, error) {
-	seriesEntry, err := ss.fetchCureTMDbEntry(ctx, tvShow)
+	return resolveSeriesReference(
+		ctx,
+		tvShow,
+		config.AppSettings.ReferencePriority,
+		ss.fetchCureTMDbEntry,
+		map[string]referenceSource{
+			"bangumi": bangumiReferenceSource{checkTwoSeasons: ss.handleTwoSeasonsCheck, fetch: ss.fetchBangumiEntry}.lookup,
+			"tvdb":    ss.lookupTVDBReference,
+		},
+	)
+}
+
+func resolveSeriesReference(ctx context.Context, tvShow model.TVShow, priority []string,
+	cureTMDb func(context.Context, model.TVShow) (*model.SeriesEntry, error), sources map[string]referenceSource,
+) (*seriesReference, error) {
+	seriesEntry, err := cureTMDb(ctx, tvShow)
 	if metadataBuildAborted(err) {
 		return nil, err
 	}
@@ -414,32 +450,14 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 		return nil, errors.Join(failures...)
 	}
 
-	for _, referenceName := range config.AppSettings.ReferencePriority {
-
-		var entry *model.SeriesEntry
-		var err error
-		logger.Info("分季依据尝试: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
-		switch referenceName {
-		case "bangumi":
-			// 当季数为 2 时，检查是否应视为单季连载
-			if seasonCount == 2 {
-				shouldSkip, checkErr := ss.handleTwoSeasonsCheck(ctx, tvShow)
-				if checkErr != nil {
-					if metadataBuildAborted(checkErr) {
-						return nil, checkErr
-					}
-					failures = append(failures, checkErr)
-					logger.Warn("分季依据 bangumi 2季特殊检查失败，继续通用查询: %v", checkErr)
-				} else if shouldSkip {
-					return nil, errors.Join(failures...)
-				}
-			}
-			entry, err = ss.fetchBangumiEntry(ctx, tvShow)
-		case "tvdb":
-			if tvdbID := collection.GetInt(tvShow.ExternalIDs, "tvdb_id"); tvdbID > 0 {
-				entry, err = ss.fetchTVDBEntry(ctx, tvdbID)
-			}
+	for _, referenceName := range priority {
+		source := sources[referenceName]
+		if source == nil {
+			logger.Info("分季依据返回空结果: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
+			continue
 		}
+		logger.Info("分季依据尝试: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
+		entry, stop, err := source(ctx, tvShow)
 		if err != nil {
 			if metadataBuildAborted(err) {
 				return nil, err
@@ -447,6 +465,9 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 			failures = append(failures, err)
 			logger.Warn("分季依据 %s 获取信息失败: %v", referenceName, err)
 			continue
+		}
+		if stop {
+			return nil, errors.Join(failures...)
 		}
 		if entry != nil {
 			logger.Info("分季依据选中: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
@@ -456,6 +477,15 @@ func (ss *SeasonSplitter) fetchSeriesEntriesSequentially(ctx context.Context, tv
 	}
 	logger.Info("分季依据均未返回结果: tmdbID=%d", tvShow.ID)
 	return nil, errors.Join(failures...)
+}
+
+func (ss *SeasonSplitter) lookupTVDBReference(ctx context.Context, tvShow model.TVShow) (*model.SeriesEntry, bool, error) {
+	tvdbID := collection.GetInt(tvShow.ExternalIDs, "tvdb_id")
+	if tvdbID <= 0 {
+		return nil, false, nil
+	}
+	entry, err := ss.fetchTVDBEntry(ctx, tvdbID)
+	return entry, false, err
 }
 
 func (ss *SeasonSplitter) fetchTVDBEntry(ctx context.Context, tvdbID int) (*model.SeriesEntry, error) {
@@ -562,6 +592,24 @@ func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbI
 	return rawSeasons, nil
 }
 
+type seasonBuildInput struct {
+	seasonCount int
+	seasons     []map[string]any
+	episodeByID map[string]map[string]any
+}
+
+type preparedEpisodeTimeline struct {
+	episodes    []map[string]any
+	episodeByID map[string]map[string]any
+}
+
+type seasonMappingResult struct {
+	episodesBySeason map[int]map[int]*model.EpisodeMap
+	seasonNumbers    []int
+	seasonNames      map[int]string
+	supplement       supplementResult
+}
+
 // 从原始信息和 SeriesEntry 构建 LogicSeries
 func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvShow model.TVShow, series *seriesReference, params url.Values) (*model.LogicSeries, error) {
 	voteAverage := 0.0
@@ -576,44 +624,78 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 		Seasons:     []*model.LogicSeason{},
 	}
 
-	maxSeason := max(0, tvShow.NumberOfSeasons)
-	// 索引 (含第 0 季)
-	rawEpLookup := make(map[string]map[string]any)
-	// 获取季详情 (不含第 0 季)
-	rawSeasons, err := ss.fetchRawSeasonsConcurrently(ctx, tmdbID, maxSeason, params)
+	buildInput, err := ss.loadSeasonBuildInput(ctx, tmdbID, tvShow, series, params)
 	if err != nil {
 		return nil, err
 	}
+	timeline, err := ss.prepareEpisodeTimeline(buildInput)
+	if err != nil {
+		return nil, err
+	}
+	mapping, err := ss.assignEpisodesToSeasons(ctx, tmdbID, tvShow, series, timeline)
+	if err != nil {
+		return nil, err
+	}
+	if err := ss.addMappedSeasons(ctx, tmdbID, logicSeries, mapping, timeline.episodeByID, params); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if mapping.supplement.history != nil {
+		ss.saveBoundaries(tmdbID, *mapping.supplement.history)
+	}
+	return logicSeries, nil
+}
 
+// 获取各季原始数据，并为显式引用的特别集建立索引。
+func (ss *SeasonSplitter) loadSeasonBuildInput(ctx context.Context, tmdbID int, tvShow model.TVShow, series *seriesReference, params url.Values) (seasonBuildInput, error) {
+	maxSeason := max(0, tvShow.NumberOfSeasons)
+	seasons, err := ss.fetchRawSeasonsConcurrently(ctx, tmdbID, maxSeason, params)
+	if err != nil {
+		return seasonBuildInput{}, err
+	}
+
+	episodeByID := make(map[string]map[string]any)
 	if series.HasAnySpecialSeason() {
 		seasonDetail, err := ss.upstreamTMDB.GetSeasonDetail(ctx, tmdbID, 0, params)
 		if err != nil {
-			return nil, fmt.Errorf("special season: %w", err)
+			return seasonBuildInput{}, fmt.Errorf("special season: %w", err)
 		}
-		if seasonDetail == nil || getEpisodesAsMapSlice(seasonDetail["episodes"]) == nil {
-			return nil, fmt.Errorf("special season: missing episode data")
+		if seasonDetail == nil {
+			return seasonBuildInput{}, fmt.Errorf("special season: missing episode data")
 		}
-		if seasonDetail != nil {
-			episodesData := getEpisodesAsMapSlice(seasonDetail["episodes"])
-			for _, rEp := range episodesData {
-				seasonNum := collection.GetInt(rEp, "season_number")
-				episodeNum := collection.GetInt(rEp, "episode_number")
-				if seasonNum >= 0 {
-					key := fmt.Sprintf("S%dE%d", seasonNum, episodeNum)
-					rawEpLookup[key] = rEp
-				}
+		episodesData := getEpisodesAsMapSlice(seasonDetail["episodes"])
+		if episodesData == nil {
+			return seasonBuildInput{}, fmt.Errorf("special season: missing episode data")
+		}
+		for _, episode := range episodesData {
+			seasonNum := collection.GetInt(episode, "season_number")
+			episodeNum := collection.GetInt(episode, "episode_number")
+			if seasonNum >= 0 {
+				key := fmt.Sprintf("S%dE%d", seasonNum, episodeNum)
+				episodeByID[key] = episode
 			}
 		}
 	}
+	return seasonBuildInput{seasonCount: maxSeason, seasons: seasons, episodeByID: episodeByID}, nil
+}
 
-	if maxSeason > 1 {
-		rawSeasons = RemoveDuplicateEpisodes(rawSeasons)
+// 统一去重、展开和排序，让后续映射只处理一条集数时间线。
+func (ss *SeasonSplitter) prepareEpisodeTimeline(input seasonBuildInput) (preparedEpisodeTimeline, error) {
+	if input.seasonCount > 1 {
+		input.seasons = RemoveDuplicateEpisodes(input.seasons)
 	}
 
-	rawEps, err := ss.flattenAndSortEpisodes(rawSeasons)
+	episodes, err := ss.flattenAndSortEpisodes(input.seasons)
 	if err != nil {
-		return nil, err
+		return preparedEpisodeTimeline{}, err
 	}
+	return preparedEpisodeTimeline{episodes: episodes, episodeByID: input.episodeByID}, nil
+}
+
+// 按参照集数填充显式映射，并将多出的 TMDb 集数分配到后续季。
+func (ss *SeasonSplitter) assignEpisodesToSeasons(ctx context.Context, tmdbID int, tvShow model.TVShow, series *seriesReference, timelineData preparedEpisodeTimeline) (seasonMappingResult, error) {
 	// 显式引用先占位，包括完全没有自动填充位置的季。
 	mapping := series.EpisodeMapping()
 	missingEps := series.MissingEpisodesBySeason()
@@ -626,7 +708,7 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	}
 	sort.Ints(seasonNumbers)
 	if len(seasonNumbers) == 0 {
-		return nil, fmt.Errorf("reference has no seasons")
+		return seasonMappingResult{}, fmt.Errorf("reference has no seasons")
 	}
 	included := make(map[model.IntPair]bool)
 	for _, episodes := range mapping {
@@ -637,14 +719,14 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 		}
 	}
 	last := seasonNumbers[len(seasonNumbers)-1]
-	timeline := seasonTimeline{episodes: rawEps, excluded: included, lastSeason: last}
+	timeline := seasonTimeline{episodes: timelineData.episodes, excluded: included, lastSeason: last}
 	seasonNames := series.SeasonNames()
 	var cuts []seasonCut
 	var supplement supplementResult
 	seasonIdx, overflowCount, tailOrder := 0, 0, 0
-	for i, ep := range rawEps {
+	for i, ep := range timelineData.episodes {
 		key := originalKey(ep)
-		rawEpLookup[fmt.Sprintf("S%dE%d", key.Season, key.Episode)] = ep
+		timelineData.episodeByID[fmt.Sprintf("S%dE%d", key.Season, key.Episode)] = ep
 		if included[key] {
 			continue
 		}
@@ -662,7 +744,7 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 		} else {
 			if overflowCount == 0 {
 				timeline.start = i
-				timeline.cadence = analyzeEpisodeCadence(rawEps)
+				timeline.cadence = analyzeEpisodeCadence(timelineData.episodes)
 				c := timeline.cadence
 				logger.Debug("溢出播出周期: tmdbID=%d, 依据=%s, 有效日期=%d, 缺失日期=%d, 间隔中位数=%.1f天, 连续比例=%.0f%%, 长休播=%d, 异常间隔=%d, 同日间隔=%d", tmdbID, series.source, c.dated, c.missing, c.medianDays, c.continuity*100, c.hiatus, c.irregular, c.sameDay)
 				supplement = ss.supplement(ctx, tvShow, series, &timeline)
@@ -691,29 +773,33 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	if overflowCount > 0 {
 		logger.Info("溢出分配完成: tmdbID=%d, 主依据=%s, 溢出集数=%d, 原末季=%d, 最终末季=%d", tmdbID, series.source, overflowCount, last, seasonNumbers[seasonIdx])
 	}
-	for _, number := range seasonNumbers {
-		if len(mapping[number]) == 0 {
+	return seasonMappingResult{
+		episodesBySeason: mapping,
+		seasonNumbers:    seasonNumbers,
+		seasonNames:      seasonNames,
+		supplement:       supplement,
+	}, nil
+}
+
+// 组装 LogicSeason 元数据；持久化边界由主流程在上下文检查后执行。
+func (ss *SeasonSplitter) addMappedSeasons(ctx context.Context, tmdbID int, logicSeries *model.LogicSeries, mapping seasonMappingResult, episodeByID map[string]map[string]any, params url.Values) error {
+	for _, number := range mapping.seasonNumbers {
+		episodes := mapping.episodesBySeason[number]
+		if len(episodes) == 0 {
 			continue
 		}
-		airDate, posterPath, err := ss.getFirstEpisodeMetadata(ctx, tmdbID, rawEpLookup, mapping[number], params)
+		airDate, posterPath, err := ss.getFirstEpisodeMetadata(ctx, tmdbID, episodeByID, episodes, params)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		name := seasonNames[number]
+		name := mapping.seasonNames[number]
 		meta := map[string]any{}
 		if posterPath != nil {
 			meta["poster_path"] = *posterPath
 		}
-		logicSeries.AddSeason(&name, &airDate, number, mapping[number], meta)
+		logicSeries.AddSeason(&name, &airDate, number, episodes, meta)
 	}
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if supplement.history != nil {
-		ss.saveBoundaries(tmdbID, *supplement.history)
-	}
-	return logicSeries, nil
+	return nil
 }
 
 // 计算集完整性评分
