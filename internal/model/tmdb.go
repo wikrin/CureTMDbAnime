@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -33,14 +34,21 @@ func (e *Episode) MappingKey() IntPair {
 	return IntPair{e.keyPart1(), e.keyPart2()}
 }
 
-func (e Episode) MarshalJSON() ([]byte, error) { // 修改接收器类型
-	// 定义一个别名类型以避免无限递归
-	type Alias Episode // 修改别名类型
-	// 将当前实例转换为别名类型
-	temp := (Alias)(e)
+func (e Episode) MarshalJSON() ([]byte, error) {
+	return json.Marshal(e.jsonFields())
+}
 
-	// 调用辅助函数合并已知字段和额外数据，并进行最终编码
-	return mergeAndMarshal(temp, e.Other)
+func (e Episode) jsonFields() map[string]any {
+	fields := tmdbFields(e.Other)
+	fields["id"] = e.ID
+	fields["episode_number"] = e.EpisodeNumber
+	fields["season_number"] = e.SeasonNumber
+	setOptional(fields, "name", e.Name)
+	setOptional(fields, "overview", e.Overview)
+	setOptional(fields, "air_date", e.AirDate)
+	setOptional(fields, "still_path", e.StillPath)
+	setOptional(fields, "runtime", e.Runtime)
+	return fields
 }
 
 func (e *Episode) Decode(data map[string]any) error {
@@ -74,14 +82,28 @@ func (s *Season) Decode(data map[string]any) error {
 	return nil
 }
 
-func (s Season) MarshalJSON() ([]byte, error) { // 修改接收器类型
-	// 定义一个别名类型以避免无限递归
-	type Alias Season // 修改别名类型
-	// 将当前实例转换为别名类型
-	temp := (Alias)(s)
+func (s Season) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.jsonFields())
+}
 
-	// 调用辅助函数合并已知字段和额外数据，并进行最终编码
-	return mergeAndMarshal(temp, s.Other)
+func (s Season) jsonFields() map[string]any {
+	fields := tmdbFields(s.Other)
+	fields["id"] = s.ID
+	fields["season_number"] = s.SeasonNumber
+	setOptional(fields, "name", s.Name)
+	setOptional(fields, "overview", s.Overview)
+	setOptional(fields, "poster_path", s.PosterPath)
+	setOptional(fields, "vote_average", s.VoteAverage)
+	setOptional(fields, "air_date", s.AirDate)
+	setOptional(fields, "episode_count", s.EpisodeCount)
+	if len(s.Episodes) != 0 {
+		episodes := make([]map[string]any, len(s.Episodes))
+		for i, episode := range s.Episodes {
+			episodes[i] = episode.jsonFields()
+		}
+		fields["episodes"] = episodes
+	}
+	return fields
 }
 
 // TMDb API 中的电视节目信息
@@ -199,14 +221,36 @@ func (t *TVShow) Decode(data map[string]any) error {
 	return nil
 }
 
-func (t TVShow) MarshalJSON() ([]byte, error) { // 修改接收器类型
-	// 定义一个别名类型以避免无限递归
-	type Alias TVShow
-	// 将当前实例转换为别名类型
-	temp := (Alias)(t)
-
-	// 调用辅助函数合并已知字段和额外数据，并进行最终编码
-	return mergeAndMarshal(temp, t.Other)
+func (t TVShow) MarshalJSON() ([]byte, error) {
+	fields := tmdbFields(t.Other)
+	fields["id"] = t.ID
+	var seasons []map[string]any
+	if t.Seasons != nil {
+		seasons = make([]map[string]any, len(t.Seasons))
+		for i, season := range t.Seasons {
+			seasons[i] = season.jsonFields()
+		}
+	}
+	fields["seasons"] = seasons
+	fields["number_of_seasons"] = t.NumberOfSeasons
+	fields["number_of_episodes"] = t.NumberOfEpisodes
+	setOptional(fields, "name", t.Name)
+	setOptional(fields, "original_name", t.OriginalName)
+	setOptional(fields, "overview", t.Overview)
+	setOptional(fields, "poster_path", t.PosterPath)
+	setOptional(fields, "backdrop_path", t.BackdropPath)
+	setOptional(fields, "vote_average", t.VoteAverage)
+	setOptional(fields, "first_air_date", t.FirstAirDate)
+	if len(t.Genres) != 0 {
+		fields["genres"] = t.Genres
+	}
+	if len(t.OriginCountry) != 0 {
+		fields["origin_country"] = t.OriginCountry
+	}
+	if len(t.ExternalIDs) != 0 {
+		fields["external_ids"] = t.ExternalIDs
+	}
+	return json.Marshal(fields)
 }
 
 func (t *TVShow) UpdateSeasonStats() {
