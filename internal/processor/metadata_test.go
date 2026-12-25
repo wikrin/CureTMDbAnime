@@ -45,7 +45,7 @@ func TestSeasonWorkersRespectMetadataGate(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			seasons, err := ss.fetchRawSeasonsConcurrently(ctx, id, 12, nil)
+			seasons, err := ss.fetchRawSeasonsConcurrently(ctx, id, 12, nil, &seasonCache{})
 			if err != nil || len(seasons) != 12 {
 				t.Errorf("show %d: %d seasons, %v", id, len(seasons), err)
 			}
@@ -86,7 +86,7 @@ func TestSeasonWorkersCancelBatchOnFailure(t *testing.T) {
 	ss.upstreamTMDB = NewUpstreamTMDB()
 	ctx, cancel := context.WithTimeout(net.WithMetadataBudget(t.Context()), 2*time.Second)
 	defer cancel()
-	seasons, err := ss.fetchRawSeasonsConcurrently(ctx, 1, 12, nil)
+	seasons, err := ss.fetchRawSeasonsConcurrently(ctx, 1, 12, nil, &seasonCache{})
 	require.Nil(t, seasons)
 	require.ErrorContains(t, err, "failed source")
 	require.NoError(t, ctx.Err())

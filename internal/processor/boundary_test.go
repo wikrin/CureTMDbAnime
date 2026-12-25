@@ -180,9 +180,9 @@ func TestLocalBoundaryEvidence(t *testing.T) {
 			for i, count := range tc.counts {
 				entry.Seasons = append(entry.Seasons, &model.SeasonEntry{SeasonNumber: i + 1, EpisodeCount: count, EpisodeCountEstimated: tc.source == "bangumi"})
 			}
-			logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{ID: 7, NumberOfSeasons: 1}, &seriesReference{entry, tc.source}, nil)
+			result, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{ID: 7, NumberOfSeasons: 1}, &seriesReference{entry, tc.source}, nil)
 			require.NoError(t, err)
-			assertSeasonCounts(t, logic, tc.want...)
+			assertSeasonCounts(t, result.logic, tc.want...)
 		})
 	}
 }

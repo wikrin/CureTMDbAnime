@@ -4,6 +4,7 @@ import (
 	"context"
 	"curetmdbanime/internal/model"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/processor"
@@ -122,4 +124,52 @@ func TestTVServiceRejectsPartialLogicalSeason(t *testing.T) {
 	season, err := svc.GetSeasonDetail(context.Background(), 987654, 3, url.Values{})
 	require.NotNil(t, err)
 	require.Nil(t, season)
+}
+
+func TestVirtualSeasonStopsRemainingSourcesOnFailure(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{}, 12)
+	stopped := make(chan struct{}, 12)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/3/tv/7/season/1" {
+			for range 3 {
+				select {
+				case <-started:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `{"status_message":"missing first season"}`)
+			return
+		}
+		started <- struct{}{}
+		<-r.Context().Done()
+		stopped <- struct{}{}
+	}))
+	defer server.Close()
+	old := config.AppSettings.TmdbAPIURL
+	defer func() { config.AppSettings.TmdbAPIURL = old }()
+	config.AppSettings.TmdbAPIURL = server.URL
+	svc := TVService{upstream: processor.NewUpstreamTMDB()}
+	one := 1
+	mappings := make(map[int]*model.EpisodeMap)
+	for i := 1; i <= 12; i++ {
+		mappings[i] = &model.EpisodeMap{Type: "tv", SeasonNumber: &i, EpisodeNumber: &one}
+	}
+	logic := &model.LogicSeries{Seasons: []*model.LogicSeason{{SeasonNumber: 3, EpisodesMap: mappings}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	season, err := svc.fetchAndMergeLogicSeasonEpisodes(ctx, 7, 3, nil, logic)
+	require.Nil(t, season)
+	require.ErrorContains(t, err, "missing first season")
+	require.EqualValues(t, 4, calls.Load())
+	for range 3 {
+		select {
+		case <-stopped:
+		case <-ctx.Done():
+			t.Fatal("outstanding requests still active")
+		}
+	}
 }

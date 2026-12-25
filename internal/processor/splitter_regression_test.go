@@ -60,8 +60,9 @@ func TestBuildLogicSeriesReferenceBoundaries(t *testing.T) {
 				entry.Seasons = append(entry.Seasons, &model.SeasonEntry{SeasonNumber: n, EpisodeCount: tc.counts[i]})
 			}
 			vote := 8.0
-			logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
+			result, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{VoteAverage: &vote, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
 			require.NoError(t, err)
+			logic := result.logic
 			require.Len(t, logic.Seasons, len(tc.want))
 			for i, n := range tc.numbers {
 				require.Equal(t, n, logic.Seasons[i].SeasonNumber)
@@ -94,8 +95,9 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 		{SeasonNumber: 4, EpisodeCount: 1},
 	}}
 	poster := "/show.jpg"
-	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{PosterPath: &poster, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
+	result, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{PosterPath: &poster, NumberOfSeasons: 1}, &seriesReference{entry, "curetmdb"}, url.Values{})
 	require.NoError(t, err)
+	logic := result.logic
 	require.Len(t, logic.Seasons, 3)
 	require.Equal(t, 0, logic.Seasons[0].EpisodesMap[1].SeasonNum())
 	require.Equal(t, "/special.jpg", *logic.Seasons[0].PosterPath)
@@ -362,9 +364,10 @@ func TestBuildLogicSeriesRejectsRequiredSpecialFailure(t *testing.T) {
 	zero, one := 0, 1
 	vote := 8.0
 	entry := &model.SeriesEntry{Seasons: []*model.SeasonEntry{{SeasonNumber: 1, EpisodeCount: 8, Include: []*model.IncludeEntry{{Order: 1, Count: 1, SeasonNumber: &zero, EpisodeNumber: &one, Type: "tv"}}}}}
-	logic, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{NumberOfSeasons: 1, VoteAverage: &vote}, &seriesReference{entry, "curetmdb"}, nil)
+	result, err := ss.buildLogicSeries(context.Background(), 7, model.TVShow{NumberOfSeasons: 1, VoteAverage: &vote}, &seriesReference{entry, "curetmdb"}, nil)
 	require.Error(t, err)
-	require.Nil(t, logic)
+	require.Nil(t, result)
+	require.Empty(t, ss.upstreamTMDB.seasons.items, "特别篇失败时应丢弃已下载的正片")
 }
 
 func TestGetLogicSeriesHonorsIncludesWithMatchingCounts(t *testing.T) {

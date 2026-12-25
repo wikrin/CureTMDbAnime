@@ -1,14 +1,14 @@
 package service
 
 import (
+	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
-	"sync"
 	"time"
 
 	"curetmdbanime/internal/collection"
@@ -189,43 +189,37 @@ func (s *TVService) fetchAndMergeLogicSeasonEpisodes(ctx context.Context, tmdbID
 	if logicSeason == nil {
 		return nil, nil
 	}
-	sources := make(map[episodeSource]map[int]model.Episode)
+	wanted := make(map[episodeSource]map[int]struct{})
 	for _, mapping := range logicSeason.EpisodesMap {
 		source, err := mappingSource(tmdbID, mapping)
 		if err != nil {
 			return nil, err
 		}
-		sources[source] = nil
+		if wanted[source] == nil {
+			wanted[source] = make(map[int]struct{})
+		}
+		wanted[source][mapping.EpisodeNum()] = struct{}{}
 	}
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var failures []error
-	sourceList := make([]episodeSource, 0, len(sources))
-	for source := range sources {
-		sourceList = append(sourceList, source)
+	// 相同映射按相同顺序请求来源，多个客户端才能共享同一批正在进行的下载。
+	sources := slices.Collect(maps.Keys(wanted))
+	slices.SortFunc(sources, func(a, b episodeSource) int {
+		return cmp.Or(cmp.Compare(a.id, b.id), cmp.Compare(a.season, b.season), cmp.Compare(a.kind, b.kind))
+	})
+	results, err := net.FetchBatch(ctx, len(sources), net.TMDBMetadataConcurrency, func(ctx context.Context, i int) (map[int]model.Episode, error) {
+		source := sources[i]
+		return s.fetchSourceEpisodes(ctx, source, params, wanted[source])
+	})
+	if err != nil {
+		return nil, err
 	}
-	for _, source := range sourceList {
-		wg.Add(1)
-		go func(source episodeSource) {
-			defer wg.Done()
-			episodes, err := s.fetchSourceEpisodes(ctx, source, params)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				failures = append(failures, err)
-			} else {
-				sources[source] = episodes
-			}
-		}(source)
-	}
-	wg.Wait()
-	if len(failures) > 0 {
-		return nil, errors.Join(failures...)
+	bySource := make(map[episodeSource]map[int]model.Episode, len(sources))
+	for i, source := range sources {
+		bySource[source] = results[i]
 	}
 	finalEpisodes := make([]model.Episode, 0, len(logicSeason.EpisodesMap))
 	for order, mapping := range logicSeason.EpisodesMap {
 		source, _ := mappingSource(tmdbID, mapping)
-		episode, found := sources[source][mapping.EpisodeNum()]
+		episode, found := bySource[source][mapping.EpisodeNum()]
 		if !found {
 			return nil, fmt.Errorf("missing mapped episode: source=%+v episode=%d", source, mapping.EpisodeNum())
 		}
@@ -240,40 +234,22 @@ func (s *TVService) fetchAndMergeLogicSeasonEpisodes(ctx context.Context, tmdbID
 	}, nil
 }
 
-func (s *TVService) fetchSourceEpisodes(ctx context.Context, source episodeSource, params url.Values) (map[int]model.Episode, error) {
-	var data map[string]any
-	var err *model.ServiceError
+func (s *TVService) fetchSourceEpisodes(ctx context.Context, source episodeSource, params url.Values, wanted map[int]struct{}) (map[int]model.Episode, error) {
 	if source.kind == "tv" {
-		data, err = s.upstream.GetSeasonDetail(ctx, source.id, source.season, params)
-	} else {
-		data, err = s.upstream.GetMovieDetail(ctx, source.id, params)
+		return s.upstream.GetMappedSeasonEpisodes(ctx, source.id, source.season, params, wanted)
 	}
+	data, err := s.upstream.GetMovieDetail(ctx, source.id, params)
 	if err != nil {
 		return nil, err
 	}
 	if data == nil {
 		return nil, fmt.Errorf("missing source data: %+v", source)
 	}
-	episodes := make(map[int]model.Episode)
-	if source.kind == "movie" {
-		var episode model.Episode
-		if err := episode.Decode(data); err != nil {
-			return nil, err
-		}
-		episodes[source.id] = episode
-	} else {
-		if data["episodes"] == nil {
-			return nil, fmt.Errorf("missing source episodes: %+v", source)
-		}
-		var season model.Season
-		if err := season.Decode(data); err != nil {
-			return nil, err
-		}
-		for _, episode := range season.Episodes {
-			episodes[episode.EpisodeNumber] = episode
-		}
+	var episode model.Episode
+	if err := episode.Decode(data); err != nil {
+		return nil, err
 	}
-	return episodes, nil
+	return map[int]model.Episode{source.id: episode}, nil
 }
 
 // 从上游 TMDb 获取季详情

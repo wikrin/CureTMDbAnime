@@ -9,11 +9,9 @@ import (
 	"slices"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/patrickmn/go-cache"
-	"golang.org/x/sync/errgroup"
 
 	"curetmdbanime/internal/collection"
 	"curetmdbanime/internal/config"
@@ -198,9 +196,19 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 			defer cancel()
 			started := time.Now()
 			logger.Debug("开始共享分季构建: tmdbID=%d, 构建超时=%s", tmdbID, logicBuildTimeout)
-			logic, err := ss.processTV(buildCtx, tmdbID, originalInfo, buildParams)
+			result, err := ss.processTV(buildCtx, tmdbID, originalInfo, buildParams)
+			// 接受整次构建后才写入各级缓存，避免回退到旧映射时混入新响应。
 			if buildCtx.Err() != nil {
-				logic, err = nil, buildCtx.Err()
+				err = buildCtx.Err()
+			} else if err == nil && result != nil {
+				err = ss.upstreamTMDB.publishSeasons(buildCtx, result.pending)
+			}
+			var logic *model.LogicSeries
+			if err == nil && result != nil {
+				logic = result.logic
+				if result.history != nil {
+					ss.saveBoundaries(tmdbID, *result.history)
+				}
 			}
 			ss.buildMu.Lock()
 			defer ss.buildMu.Unlock()
@@ -498,7 +506,7 @@ func (ss *SeasonSplitter) fetchTVDBEntry(ctx context.Context, tvdbID int) (*mode
 }
 
 // 处理电视剧信息并构建 LogicSeries
-func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*model.LogicSeries, error) {
+func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*seasonBuildResult, error) {
 	if originalInfo == nil {
 		return nil, nil
 	}
@@ -563,38 +571,18 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 }
 
 // 单剧最多使用一个来源的并发额度，避免自行填满全局等待队列。
-func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbID int, maxSeason int, params url.Values) ([]map[string]any, error) {
-	rawSeasons := make([]map[string]any, maxSeason)
-	group, workerCtx := errgroup.WithContext(net.WithSeasonBatch(ctx))
-	var next atomic.Int64
-	for range min(maxSeason, net.TMDBMetadataConcurrency) {
-		group.Go(func() error {
-			for workerCtx.Err() == nil {
-				number := int(next.Add(1))
-				if number > maxSeason {
-					return nil
-				}
-				season, err := ss.upstreamTMDB.GetSeasonDetail(workerCtx, tmdbID, number, params)
-				if err != nil {
-					return fmt.Errorf("season %d: %w", number, err)
-				}
-				episodes := getEpisodesAsMapSlice(season["episodes"])
-				if episodes == nil {
-					return fmt.Errorf("season %d: missing episode data", number)
-				}
-				season["episodes"] = episodes
-				rawSeasons[number-1] = season
-			}
-			return workerCtx.Err()
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
-	}
-	return rawSeasons, nil
+func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbID int, maxSeason int, params url.Values, pending *seasonCache) ([]map[string]any, error) {
+	return net.FetchBatch(net.WithSeasonBatch(ctx), maxSeason, net.TMDBMetadataConcurrency, func(ctx context.Context, i int) (map[string]any, error) {
+		season, err := ss.upstreamTMDB.buildSeason(ctx, tmdbID, i+1, params, pending)
+		if err != nil {
+			return nil, fmt.Errorf("season %d: %w", i+1, err)
+		}
+		return season, nil
+	})
 }
 
 type seasonBuildInput struct {
+	pending     *seasonCache
 	seasons     []map[string]any
 	episodeByID map[model.IntPair]map[string]any
 }
@@ -611,8 +599,14 @@ type seasonMappingResult struct {
 	supplement       supplementResult
 }
 
-// 从原始信息和 SeriesEntry 构建 LogicSeries
-func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvShow model.TVShow, series *seriesReference, params url.Values) (*model.LogicSeries, error) {
+type seasonBuildResult struct {
+	logic   *model.LogicSeries
+	pending *seasonCache
+	history *boundaryHistory
+}
+
+// 只构建映射，原始季和季首记录由共享构建统一发布。
+func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvShow model.TVShow, series *seriesReference, params url.Values) (*seasonBuildResult, error) {
 	voteAverage := 0.0
 	if tvShow.VoteAverage != nil {
 		voteAverage = *tvShow.VoteAverage
@@ -640,40 +634,31 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if mapping.supplement.history != nil {
-		ss.saveBoundaries(tmdbID, *mapping.supplement.history)
-	}
-	return logicSeries, nil
+	return &seasonBuildResult{logic: logicSeries, pending: buildInput.pending, history: mapping.supplement.history}, nil
 }
 
 // 获取各季原始数据，并为显式引用的特别集建立索引。
 func (ss *SeasonSplitter) loadSeasonBuildInput(ctx context.Context, tmdbID int, tvShow model.TVShow, series *seriesReference, params url.Values) (seasonBuildInput, error) {
 	maxSeason := max(0, tvShow.NumberOfSeasons)
-	seasons, err := ss.fetchRawSeasonsConcurrently(ctx, tmdbID, maxSeason, params)
+	pending := &seasonCache{}
+	seasons, err := ss.fetchRawSeasonsConcurrently(ctx, tmdbID, maxSeason, params, pending)
 	if err != nil {
 		return seasonBuildInput{}, err
 	}
 
 	episodeByID := make(map[model.IntPair]map[string]any)
 	if series.HasAnySpecialSeason() {
-		seasonDetail, err := ss.upstreamTMDB.GetSeasonDetail(ctx, tmdbID, 0, params)
+		seasonDetail, err := ss.upstreamTMDB.buildSeason(ctx, tmdbID, 0, params, pending)
 		if err != nil {
 			return seasonBuildInput{}, fmt.Errorf("special season: %w", err)
 		}
-		if seasonDetail == nil {
-			return seasonBuildInput{}, fmt.Errorf("special season: missing episode data")
-		}
-		episodesData := getEpisodesAsMapSlice(seasonDetail["episodes"])
-		if episodesData == nil {
-			return seasonBuildInput{}, fmt.Errorf("special season: missing episode data")
-		}
-		for _, episode := range episodesData {
+		for _, episode := range seasonDetail["episodes"].([]map[string]any) {
 			if key := originalKey(episode); key.Season >= 0 {
 				episodeByID[key] = episode
 			}
 		}
 	}
-	return seasonBuildInput{seasons: seasons, episodeByID: episodeByID}, nil
+	return seasonBuildInput{pending: pending, seasons: seasons, episodeByID: episodeByID}, nil
 }
 
 // 统一去重、展开和排序，让后续映射只处理一条集数时间线。

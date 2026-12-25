@@ -28,6 +28,7 @@ type UpstreamTMDB struct {
 	httpClient *http.Client
 	requestMu  sync.Mutex
 	inflight   map[string]*detailRequest
+	seasons    seasonCache
 }
 
 type detailRequest struct {
@@ -174,10 +175,13 @@ func (u *UpstreamTMDB) GetTVDetail(ctx context.Context, tmdbID int, params url.V
 	return u.sharedDetails(ctx, tmdbURL(path, query))
 }
 
-// 获取指定 TMDB ID 电视剧的指定季度详情
+func seasonURL(tmdbID, seasonNumber int, params url.Values) string {
+	return tmdbURL(fmt.Sprintf("tv/%d/season/%d", tmdbID, seasonNumber), params)
+}
+
+// 普通季只共享进行中的下载，直接返回上游的完整响应。
 func (u *UpstreamTMDB) GetSeasonDetail(ctx context.Context, tmdbID, seasonNumber int, params url.Values) (map[string]any, *model.ServiceError) {
-	path := fmt.Sprintf("tv/%d/season/%d", tmdbID, seasonNumber)
-	return u.sharedDetails(ctx, tmdbURL(path, params))
+	return u.sharedDetails(ctx, seasonURL(tmdbID, seasonNumber, params))
 }
 
 // 获取指定电视剧特定季度特定剧集详情

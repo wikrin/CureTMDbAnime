@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,11 +43,13 @@ func TestSupplementedSeasonRoutes(t *testing.T) {
 			episodes = append(episodes, map[string]any{"id": number, "season_number": 1, "episode_number": number, "name": fmt.Sprint(number), "air_date": first.AddDate(0, 0, 7*j).Format(time.DateOnly)})
 		}
 	}
+	var seasons atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/3/tv/220542":
 			fmt.Fprint(w, `{"id":220542,"name":"show","number_of_seasons":1,"seasons":[{"season_number":1,"episode_count":60}],"next_episode_to_air":{"season_number":1,"episode_number":49}}`)
 		case "/3/tv/220542/season/1":
+			seasons.Add(1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"season_number": 1, "episodes": episodes})
 		case "/3/tv/220542/season/1/episode/49":
 			_ = json.NewEncoder(w).Encode(episodes[48])
@@ -90,6 +93,12 @@ func TestSupplementedSeasonRoutes(t *testing.T) {
 	require.Len(t, season.Episodes, 12)
 	require.Equal(t, 49, season.Episodes[0].ID)
 	require.Equal(t, 60, season.Episodes[11].ID)
+	for _, n := range []int{1, 2} {
+		var earlier model.Season
+		get(fmt.Sprintf("/3/tv/220542/season/%d", n), &earlier)
+		require.Len(t, earlier.Episodes, 24)
+	}
+	require.EqualValues(t, 1, seasons.Load())
 	var episode model.Episode
 	get("/3/tv/220542/season/3/episode/1", &episode)
 	require.Equal(t, 49, episode.ID)
