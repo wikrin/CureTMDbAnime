@@ -515,15 +515,9 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 			continue
 		}
 
-		logger.Debug("处理条目[%d]: %s", detail[BangumiNameCN], detail)
-		nameCN := ""
-		if nc, ok := detail[BangumiNameCN].(string); ok {
-			nameCN = nc
-		}
-		name := ""
-		if n, ok := detail[BangumiName].(string); ok {
-			name = n
-		}
+		nameCN := collection.GetString(detail, BangumiNameCN)
+		name := collection.GetString(detail, BangumiName)
+		logger.Debug("处理 Bangumi 条目: ID=%d, 中文名=%s, 原名=%s, 字段数=%d", sid, nameCN, name, len(detail))
 
 		num := b.ExtractSeasonNumber(name, nameCN)
 

@@ -148,9 +148,7 @@ func (ss *SeasonSplitter) MappingSnapshot(tmdbID int) *model.LogicSeries {
 	if logic, found := ss.CachedLogicSeries(tmdbID); found {
 		return logic
 	}
-	ss.buildMu.Lock()
-	defer ss.buildMu.Unlock()
-	ss.initLogicCacheLocked()
+	// CachedLogicSeries 已初始化两个并发安全的缓存。
 	entry, _ := ss.lastGoodCache.Get(fmt.Sprintf("logic_series_%d", tmdbID))
 	logic, _ := entry.(*model.LogicSeries)
 	if logic != nil {
@@ -171,20 +169,24 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 	if cachedLogic, found := ss.logicCache.Get(cacheKey); found {
 		switch logic := cachedLogic.(type) {
 		case *model.LogicSeries:
-			logger.Debug("分季缓存命中: tmdbID=%d, 结果=已修正", tmdbID)
 			ss.buildMu.Unlock()
+			logger.Debug("分季缓存命中: tmdbID=%d, 结果=已修正", tmdbID)
 			return logic, nil
 		case checkedUnmodified:
-			logger.Debug("分季缓存命中: tmdbID=%d, 结果=无需修正", tmdbID)
 			ss.buildMu.Unlock()
+			logger.Debug("分季缓存命中: tmdbID=%d, 结果=无需修正", tmdbID)
 			return nil, nil
 		}
 	}
-	build := ss.builds[tmdbID]
-	if build == nil {
+	build, shared := ss.builds[tmdbID]
+	if !shared {
 		build = &logicBuild{done: make(chan struct{})}
 		ss.builds[tmdbID] = build
-		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logicBuildTimeout)
+	}
+	ss.buildMu.Unlock()
+	if shared {
+		logger.Debug("复用进行中的分季构建: tmdbID=%d", tmdbID)
+	} else {
 		buildParams := make(url.Values, len(params))
 		for key, values := range params {
 			if key == "append_to_response" {
@@ -192,87 +194,88 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 			}
 			buildParams[key] = slices.Clone(values)
 		}
-		go func() {
-			defer cancel()
-			started := time.Now()
-			logger.Debug("开始共享分季构建: tmdbID=%d, 构建超时=%s", tmdbID, logicBuildTimeout)
-			result, err := ss.processTV(buildCtx, tmdbID, originalInfo, buildParams)
-			// 接受整次构建后才写入各级缓存，避免回退到旧映射时混入新响应。
-			if buildCtx.Err() != nil {
-				err = buildCtx.Err()
-			} else if err == nil && result != nil {
-				err = ss.upstreamTMDB.publishSeasons(buildCtx, result.pending)
-			}
-			var logic *model.LogicSeries
-			if err == nil && result != nil {
-				logic = result.logic
-				if result.history != nil {
-					ss.saveBoundaries(tmdbID, *result.history)
-				}
-			}
-			ss.buildMu.Lock()
-			defer ss.buildMu.Unlock()
-			build.logic = logic
-			if err != nil {
-				build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
-				if previous, found := ss.lastGoodCache.Get(cacheKey); found {
-					build.logic, _ = previous.(*model.LogicSeries)
-				}
-			} else if logic != nil {
-				ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
-				ss.lastGoodCache.Set(cacheKey, logic, cache.DefaultExpiration)
-			} else if originalInfo != nil {
-				ss.logicCache.Set(cacheKey, checkedUnmodified{}, cache.DefaultExpiration)
-				ss.lastGoodCache.Delete(cacheKey)
-			}
-			outcome := "未检查"
-			outputCounts := make(map[int]int)
-			if build.logic != nil {
-				for _, season := range build.logic.Seasons {
-					outputCounts[season.SeasonNumber] = len(season.EpisodesMap)
-				}
-			}
-			if build.logic == nil && originalInfo != nil {
-				var originalShow model.TVShow
-				if originalShow.Decode(originalInfo) == nil {
-					outputCounts = originalShow.SeasonEpisodeCounts()
-				}
-			}
-			if err != nil {
-				outcome = "失败"
-				if build.logic != nil {
-					_, expires, _ := ss.lastGoodCache.GetWithExpiration(cacheKey)
-					if net.IsMetadataBusy(err) {
-						logger.WarnThrottled("分季备用映射", 30*time.Second, "分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
-					} else {
-						logger.Warn("分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s", tmdbID, err, time.Until(expires).Round(time.Second))
-					}
-				} else {
-					if net.IsMetadataBusy(err) {
-						logger.WarnThrottled("分季构建失败", 30*time.Second, "分季构建失败，保留原始结构且不缓存失败结果: tmdbID=%d, 原因=%v", tmdbID, err)
-					} else {
-						logger.Warn("分季构建失败，保留原始结构且不缓存失败结果: tmdbID=%d, 原因=%v", tmdbID, err)
-					}
-				}
-			} else if logic != nil {
-				outcome = "已修正"
-			} else if originalInfo != nil {
-				outcome = "保留原始结构"
-			}
-			logger.Info("分季构建完成: tmdbID=%d, 结果=%s, 输出结构=%v, 耗时=%s", tmdbID, outcome, outputCounts, time.Since(started).Round(time.Millisecond))
-			delete(ss.builds, tmdbID)
-			close(build.done)
-		}()
-	} else {
-		logger.Debug("复用进行中的分季构建: tmdbID=%d", tmdbID)
+		go ss.runLogicBuild(context.WithoutCancel(ctx), tmdbID, cacheKey, originalInfo, buildParams, build)
 	}
-	ss.buildMu.Unlock()
 	select {
 	case <-ctx.Done():
 		logger.Debug("调用方取消等待，共享构建继续: tmdbID=%d", tmdbID)
 		return nil, model.NewServiceError(http.StatusRequestTimeout, "等待剧集逻辑取消", ctx.Err())
 	case <-build.done:
 		return build.logic, build.err
+	}
+}
+
+func (ss *SeasonSplitter) runLogicBuild(ctx context.Context, tmdbID int, cacheKey string, originalInfo map[string]any, params url.Values, build *logicBuild) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(ctx, logicBuildTimeout)
+	defer cancel()
+	logger.Debug("开始共享分季构建: tmdbID=%d, 构建超时=%s", tmdbID, logicBuildTimeout)
+	result, counts, err := ss.processTV(net.WithMetadataBudget(ctx), tmdbID, originalInfo, params)
+	// 接受整次构建后才写入各级缓存，避免回退到旧映射时混入新响应。
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	} else if err == nil && result != nil {
+		err = ss.upstreamTMDB.publishSeasons(ctx, result.pending)
+	}
+	var logic *model.LogicSeries
+	if err != nil {
+		build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
+	} else if result != nil {
+		logic = result.logic
+		if result.history != nil {
+			ss.saveBoundaries(tmdbID, *result.history)
+		}
+	}
+
+	var expires time.Time
+	ss.buildMu.Lock()
+	if err != nil {
+		var previous any
+		previous, expires, _ = ss.lastGoodCache.GetWithExpiration(cacheKey)
+		logic, _ = previous.(*model.LogicSeries)
+	} else if logic != nil {
+		ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
+		ss.lastGoodCache.Set(cacheKey, logic, cache.DefaultExpiration)
+	} else if originalInfo != nil {
+		ss.logicCache.Set(cacheKey, checkedUnmodified{}, cache.DefaultExpiration)
+		ss.lastGoodCache.Delete(cacheKey)
+	}
+	build.logic = logic
+	delete(ss.builds, tmdbID)
+	close(build.done)
+	ss.buildMu.Unlock()
+
+	elapsed := time.Since(started).Round(time.Millisecond)
+	if logic != nil {
+		counts = make(map[int]int, len(logic.Seasons))
+		for _, season := range logic.Seasons {
+			counts[season.SeasonNumber] = len(season.EpisodesMap)
+		}
+	}
+	outcome := "未检查"
+	switch {
+	case err != nil:
+		outcome = "失败"
+		logBuildFailure(tmdbID, err, expires)
+	case logic != nil:
+		outcome = "已修正"
+	case originalInfo != nil:
+		outcome = "保留原始结构"
+	}
+	logger.Info("分季构建完成: tmdbID=%d, 结果=%s, 输出结构=%v, 耗时=%s", tmdbID, outcome, counts, elapsed)
+}
+
+func logBuildFailure(tmdbID int, err error, expires time.Time) {
+	key, message := "分季构建失败", "分季构建失败，保留原始结构且不缓存失败结果: tmdbID=%d, 原因=%v"
+	args := []any{tmdbID, err}
+	if !expires.IsZero() {
+		key, message = "分季备用映射", "分季刷新失败，沿用最近完整映射: tmdbID=%d, 原因=%v, 备用映射剩余有效期=%s"
+		args = append(args, time.Until(expires).Round(time.Second))
+	}
+	if net.IsMetadataBusy(err) {
+		logger.WarnThrottled(key, 30*time.Second, message, args...)
+	} else {
+		logger.Warn(message, args...)
 	}
 }
 
@@ -506,21 +509,18 @@ func (ss *SeasonSplitter) fetchTVDBEntry(ctx context.Context, tvdbID int) (*mode
 }
 
 // 处理电视剧信息并构建 LogicSeries
-func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*seasonBuildResult, error) {
+func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInfo map[string]any, params url.Values) (*seasonBuildResult, map[int]int, error) {
 	if originalInfo == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-
-	buildCtx, cancel := context.WithTimeout(ctx, logicBuildTimeout)
-	defer cancel()
-	ctx = net.WithMetadataBudget(buildCtx)
 
 	// 将原始数据转换为 model.TVShow
 	var tvShow model.TVShow
 	if err := tvShow.Decode(originalInfo); err != nil {
-		return nil, fmt.Errorf("解码原始电视剧数据到 model.TVShow 失败: %w", err)
+		return nil, nil, fmt.Errorf("解码原始电视剧数据到 model.TVShow 失败: %w", err)
 	}
 
+	seasonEpisodeCounts := tvShow.SeasonEpisodeCounts()
 	seriesEntry, err := ss.fetchSeriesEntriesSequentially(ctx, tvShow)
 	if err == nil {
 		err = ctx.Err()
@@ -531,13 +531,12 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 		} else {
 			logger.Error("获取剧集信息失败: %v", err)
 		}
-		return nil, err
+		return nil, seasonEpisodeCounts, err
 	}
 	if seriesEntry == nil {
 		logger.Info("保留原始分季结构: tmdbID=%d, 原因=未找到可用参照", tmdbID)
-		return nil, nil
+		return nil, seasonEpisodeCounts, nil
 	}
-	seasonEpisodeCounts := tvShow.SeasonEpisodeCounts()
 	referenceCounts := make(map[int]int, len(seriesEntry.Seasons))
 	for _, season := range seriesEntry.Seasons {
 		referenceCounts[season.SeasonNumber] = season.EpisodeCount
@@ -564,10 +563,11 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 	}
 	if !needsOverride && !seriesEntry.HasInconsistent(seasonEpisodeCounts) {
 		logger.Info("保留原始分季结构: tmdbID=%d, 原因=集数未超出参照且无显式映射", tmdbID)
-		return nil, nil
+		return nil, seasonEpisodeCounts, nil
 	}
 
-	return ss.buildLogicSeries(ctx, tmdbID, tvShow, seriesEntry, params)
+	result, err := ss.buildLogicSeries(ctx, tmdbID, tvShow, seriesEntry, params)
+	return result, seasonEpisodeCounts, err
 }
 
 // 单剧最多使用一个来源的并发额度，避免自行填满全局等待队列。
@@ -913,7 +913,8 @@ func removeDuplicates(seasons []timelineSeason) {
 			if candidate.slot() == keeper.slot() {
 				continue
 			}
-			logger.Debug("标记剧集S%dE%d为移除: %v", candidate.OriginalSeasonIdx, candidate.OriginalEpIdx, candidate)
+			logger.Debug("跨季去重: 移除 S%dE%d, 保留 S%dE%d", candidate.SeasonNumber, collection.GetInt(candidate.Episode, "episode_number"),
+				keeper.SeasonNumber, collection.GetInt(keeper.Episode, "episode_number"))
 			slotsToRemove[candidate.slot()] = true
 		}
 	}

@@ -20,6 +20,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTVServiceSummarizesSeasonsWithoutAirDate(t *testing.T) {
+	logic := &model.LogicSeries{}
+	logic.AddSeason(nil, nil, 1, map[int]*model.EpisodeMap{1: {Type: "tv"}}, nil)
+	show, err := new(TVService).applyTVLogicAndTransform(7, map[string]any{"id": 7}, logic)
+	require.Nil(t, err)
+	require.Equal(t, 1, show.NumberOfSeasons)
+	require.Equal(t, 1, show.NumberOfEpisodes)
+	require.Nil(t, show.Seasons[0].AirDate)
+}
+
 func TestTVServiceReusesCheckedUnmodified(t *testing.T) {
 	old := config.AppSettings
 	var tvRequests atomic.Int32

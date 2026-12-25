@@ -289,9 +289,9 @@ func UnmarshalResponse[T any](bodyBytes []byte) (T, error) {
 	var typedResult T
 	if err := json.Unmarshal(bodyBytes, &typedResult); err != nil {
 		if IsMetadataBusy(err) {
-			logger.Debug("JSON 响应体解码失败，响应内容: %s，错误: %v", bodyBytes, err)
+			logger.Debug("JSON 响应体解码失败，字节数: %d，错误: %v", len(bodyBytes), err)
 		} else {
-			logger.Error("JSON 响应体解码失败，响应内容: %s，错误: %v", bodyBytes, err)
+			logger.Error("JSON 响应体解码失败，字节数: %d，错误: %v", len(bodyBytes), err)
 		}
 		var zero T
 		return zero, fmt.Errorf("JSON 响应体解码失败: %w", err)

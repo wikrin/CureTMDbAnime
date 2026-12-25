@@ -175,7 +175,10 @@ func decodeTMDB(bodyBytes []byte, requestErr *model.ServiceError) (map[string]an
 		return nil, model.NewServiceError(http.StatusInternalServerError, "解析 JSON 响应错误", err)
 	}
 
-	logger.Debug("UpstreamTMDB: %v", result)
+	seasons, _ := result["seasons"].([]any)
+	episodes, _ := result["episodes"].([]any)
+	logger.Debug("TMDB 响应: ID=%d, 字节数=%d, 字段数=%d, 季列表长度=%d, 集列表长度=%d",
+		collection.GetInt(result, "id"), len(bodyBytes), len(result), len(seasons), len(episodes))
 	return result, nil
 }
 

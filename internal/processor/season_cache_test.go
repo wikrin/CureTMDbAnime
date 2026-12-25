@@ -87,7 +87,7 @@ func TestCanceledBuildDiscardsPendingSeasons(t *testing.T) {
 	key := seasonURL(7, 1, nil)
 	old := newSeasonResponse(key, 1, []byte(`{"episodes":[{"episode_number":2}]}`))
 	u.seasons.put(old)
-	result, err := ss.processTV(ctx, 7, originalTestShow(), nil)
+	result, _, err := ss.processTV(ctx, 7, originalTestShow(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, result.pending.get(key))
 	require.Same(t, old, u.seasons.get(key))

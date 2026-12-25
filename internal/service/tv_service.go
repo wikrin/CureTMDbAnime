@@ -93,15 +93,14 @@ func (s *TVService) applyTVLogicAndTransform(tmdbID int, originalTVShowData map[
 
 	// 如果存在自定义逻辑，则应用
 	if logicSeriesData != nil {
-		logger.Info("开始重写剧集信息: TMDB ID=%d", tmdbID)
 		if logicSeriesData.Name != nil && (tvShow.Name == nil || *logicSeriesData.Name != *tvShow.Name) {
 			tvShow.Name = logicSeriesData.Name
-			logger.Info("剧集名称已重写为: %s", *logicSeriesData.Name)
+			logger.Debug("剧集名称已重写为: %s", *logicSeriesData.Name)
 		}
 
 		s.remapTVDetailEpisodeReferences(tmdbID, tvShow.Other, logicSeriesData)
 
-		mergedSeasons := []model.Season{}
+		mergedSeasons := make([]model.Season, 0, len(logicSeriesData.Seasons)+1)
 		season0 := s.findSeasonByNumber(tvShow.Seasons, 0)
 		if season0 != nil {
 			mergedSeasons = append(mergedSeasons, *season0)
@@ -118,11 +117,16 @@ func (s *TVService) applyTVLogicAndTransform(tmdbID int, originalTVShowData map[
 				SeasonNumber: logicSeason.SeasonNumber,
 				VoteAverage:  logicSeason.VoteAverage,
 			}
-			logger.Info("季 %d 总集数=%d, 首播日期=%s", newSeason.SeasonNumber, *newSeason.EpisodeCount, *newSeason.AirDate)
+			airDate := ""
+			if newSeason.AirDate != nil {
+				airDate = *newSeason.AirDate
+			}
+			logger.Debug("季 %d 总集数=%d, 首播日期=%s", newSeason.SeasonNumber, *newSeason.EpisodeCount, airDate)
 			mergedSeasons = append(mergedSeasons, newSeason)
 		}
 
 		tvShow.SetSeasons(mergedSeasons)
+		logger.Info("剧集信息重写完成: TMDB ID=%d, 正片季数=%d, 总集数=%d", tmdbID, tvShow.NumberOfSeasons, tvShow.NumberOfEpisodes)
 	}
 
 	return &tvShow, nil
