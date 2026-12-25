@@ -99,7 +99,7 @@ func (s *TVService) applyTVLogicAndTransform(tmdbID int, originalTVShowData map[
 			logger.Info("剧集名称已重写为: %s", *logicSeriesData.Name)
 		}
 
-		s.remapTVDetailEpisodeReferences(tmdbID, tvShow.Other, logicSeriesData.OrgMap(tmdbID))
+		s.remapTVDetailEpisodeReferences(tmdbID, tvShow.Other, logicSeriesData)
 
 		mergedSeasons := []model.Season{}
 		season0 := s.findSeasonByNumber(tvShow.Seasons, 0)
@@ -351,8 +351,8 @@ func (s *TVService) getUpstreamEpisodeDetail(ctx context.Context, tmdbID int, se
 
 // 重映射电视剧详情中的剧集引用字段
 // 根据自定义逻辑映射表，更新季号和集号
-func (s *TVService) remapTVDetailEpisodeReferences(tmdbID int, other map[string]any, orgMap map[model.IntPair]model.IntPair) {
-	if len(other) == 0 || len(orgMap) == 0 {
+func (s *TVService) remapTVDetailEpisodeReferences(tmdbID int, other map[string]any, logic *model.LogicSeries) {
+	if len(other) == 0 {
 		return
 	}
 
@@ -363,14 +363,14 @@ func (s *TVService) remapTVDetailEpisodeReferences(tmdbID int, other map[string]
 	}
 
 	for _, field := range fieldsToRemap {
-		remapSingleEpisodeField(tmdbID, other, field, orgMap)
+		remapSingleEpisodeField(tmdbID, other, field, logic)
 	}
 }
 
 // 重映射单个剧集引用字段
 // 如果字段存在且其原始季号/集号在映射表中，则更新为逻辑季号/集号
 // 返回是否成功进行了重映射
-func remapSingleEpisodeField(tmdbID int, other map[string]any, key string, orgMap map[model.IntPair]model.IntPair) bool {
+func remapSingleEpisodeField(tmdbID int, other map[string]any, key string, logic *model.LogicSeries) bool {
 	rawEpisode, exists := other[key]
 	if !exists {
 		logger.Debug("字段 %s 不存在", key)
@@ -389,7 +389,7 @@ func remapSingleEpisodeField(tmdbID int, other map[string]any, key string, orgMa
 		return false
 	}
 
-	if mapped, found := orgMap[model.IntPair{Season: seasonNumber, Episode: episodeNumber}]; found {
+	if mapped, found := logic.MappedEpisode(tmdbID, model.IntPair{Season: seasonNumber, Episode: episodeNumber}); found {
 		episodeMap["season_number"] = mapped.Season
 		episodeMap["episode_number"] = mapped.Episode
 		if mapped.Season != seasonNumber || mapped.Episode != episodeNumber {

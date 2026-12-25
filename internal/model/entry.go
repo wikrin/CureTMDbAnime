@@ -2,7 +2,6 @@ package model
 
 import (
 	"fmt"
-	"sort"
 
 	"curetmdbanime/internal/collection"
 	"curetmdbanime/internal/logger"
@@ -103,11 +102,8 @@ func (se *SeasonEntry) IncludedEpisodes() map[int]*EpisodeMap {
 	return result
 }
 
-// 返回一个已排序的缺失剧集编号列表
-// 该函数通过比较 `Include` 中定义的剧集和 `EpisodeCount` 定义的总剧集数来找出缺失的剧集
-// 返回值: 一个整数切片, 包含所有缺失的剧集编号
+// MissingEpisodes 按集号顺序补足本季。范围外的显式引用也占用集数，优先保留靠前的空位。
 func (se *SeasonEntry) MissingEpisodes() []int {
-	// current 存储 SeasonEntry 中 Include 字段包含的所有剧集顺序
 	current := collection.NewSet[int]()
 	for _, item := range se.Include {
 		for order := item.Order; order < item.Order+item.Count; order++ {
@@ -115,29 +111,17 @@ func (se *SeasonEntry) MissingEpisodes() []int {
 		}
 	}
 
-	// allExpected 存储所有期望的剧集顺序（从1到EpisodeCount）
-	allExpected := collection.NewSet[int]()
-	for i := 1; i <= se.EpisodeCount; i++ {
-		allExpected.Add(i)
+	if len(current) >= se.EpisodeCount {
+		return []int{}
 	}
-
-	// extra 存储在 current 中存在但不在 allExpected 中的剧集（即多余的剧集）
-	extra := current.Difference(allExpected)
-
-	// missing 存储在 allExpected 中存在但不在 current 中的剧集（即缺失的剧集）
-	missing := allExpected.Difference(current).ToSlice()
-	sort.Ints(missing) // 对缺失剧集进行排序
-
-	// 如果有多余的剧集
-	if len(extra) > 0 {
-		// 如果缺失的剧集数量多于多余的剧集数量, 则从缺失剧集列表中移除与多余剧集数量相同的部分
-		if len(missing) > len(extra) {
-			return missing[:len(missing)-len(extra)]
+	needed := se.EpisodeCount - len(current)
+	missing := make([]int, 0, needed)
+	for order := 1; len(missing) < needed; order++ {
+		if !current.Contains(order) {
+			missing = append(missing, order)
 		}
-		// 如果多余的剧集数量大于或等于缺失剧集数量, 则认为没有缺失剧集（经过调整后）
-		return []int{} // 多余的剧集数量多于或等于缺失剧集数量, 因此调整后没有缺失剧集
 	}
-	return missing // 没有多余剧集, 直接返回缺失剧集列表
+	return missing
 }
 
 // 表示一个系列条目信息
@@ -249,10 +233,10 @@ func (se *SeriesEntry) MissingEpisodesBySeason() map[int][]int {
 // 返回一个从季编号到剧集映射的映射
 // 返回值: 一个 map, 键为季编号, 值为该季的剧集映射 (map[int]*EpisodeMap)
 func (se *SeriesEntry) EpisodeMapping() map[int]map[int]*EpisodeMap {
-	mapping := make(map[int]map[int]*EpisodeMap)
+	mapping := make(map[int]map[int]*EpisodeMap, len(se.Seasons))
 	for _, season := range se.Seasons {
-		if len(season.IncludedEpisodes()) > 0 {
-			mapping[season.SeasonNumber] = season.IncludedEpisodes()
+		if included := season.IncludedEpisodes(); len(included) > 0 {
+			mapping[season.SeasonNumber] = included
 		}
 	}
 	return mapping

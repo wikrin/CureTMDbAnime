@@ -631,6 +631,7 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	if err := ss.addMappedSeasons(ctx, tmdbID, logicSeries, mapping, timeline.episodeByID, params); err != nil {
 		return nil, err
 	}
+	logicSeries.IndexEpisodes(tmdbID)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

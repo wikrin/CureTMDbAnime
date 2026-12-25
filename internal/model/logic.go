@@ -2,6 +2,8 @@ package model
 
 import (
 	"fmt"
+	"iter"
+	"maps"
 	"sort"
 
 	"curetmdbanime/internal/collection"
@@ -14,11 +16,18 @@ type LogicSeries struct {
 	VoteAverage float64        `json:"vote_average"`          // 平均评分
 	PosterPath  *string        `json:"poster_path,omitempty"` // 海报路径
 	Overview    *string        `json:"overview,omitempty"`    // 概述
+
+	indexedID int
+	reverse   map[IntPair]IntPair
 }
 
-// orgMap 聚合所有季的剧集映射
+// OrgMap 返回一份独立的反向映射。
 func (ls *LogicSeries) OrgMap(tmdbID int) map[IntPair]IntPair {
-	result := make(map[IntPair]IntPair)
+	count := 0
+	for _, season := range ls.Seasons {
+		count += len(season.EpisodesMap)
+	}
+	result := make(map[IntPair]IntPair, count)
 	for _, season := range ls.Seasons {
 		for order, ep := range season.EpisodesMap {
 			// 跨剧引用的原季集号与本剧可能相同，不能覆盖本剧的反向映射。
@@ -30,6 +39,29 @@ func (ls *LogicSeries) OrgMap(tmdbID int) map[IntPair]IntPair {
 	}
 
 	return result
+}
+
+// IndexEpisodes 在发布完整分季前调用。之后只通过查询和遍历读取索引。
+func (ls *LogicSeries) IndexEpisodes(tmdbID int) {
+	ls.indexedID = tmdbID
+	ls.reverse = ls.OrgMap(tmdbID)
+}
+
+func (ls *LogicSeries) episodeIndex(tmdbID int) map[IntPair]IntPair {
+	if ls.reverse != nil && ls.indexedID == tmdbID {
+		return ls.reverse
+	}
+	// 兼容直接创建或反序列化的快照，读取时无需写入共享对象。
+	return ls.OrgMap(tmdbID)
+}
+
+func (ls *LogicSeries) MappedEpisode(tmdbID int, source IntPair) (IntPair, bool) {
+	target, found := ls.episodeIndex(tmdbID)[source]
+	return target, found
+}
+
+func (ls *LogicSeries) EpisodeMappings(tmdbID int) iter.Seq2[IntPair, IntPair] {
+	return maps.All(ls.episodeIndex(tmdbID))
 }
 
 // 向 LogicSeries 添加一个 LogicSeason
@@ -62,6 +94,7 @@ func (ls *LogicSeries) AddSeason(name *string, airDate *string,
 	}
 
 	ls.Seasons = append(ls.Seasons, newSeason) // 添加新季
+	ls.reverse = nil
 }
 
 // 根据季编号返回 LogicSeason
