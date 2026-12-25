@@ -17,6 +17,7 @@ import (
 const (
 	streamHeartbeat    = 15 * time.Second
 	streamWriteTimeout = 10 * time.Second
+	replayBatchBytes   = 32 << 10
 )
 
 func parseLogQuery(c *gin.Context) (logger.QueryOptions, error) {
@@ -131,14 +132,14 @@ func serveLogStream(c *gin.Context, heartbeat, writeTimeout time.Duration) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache, no-store")
 	c.Header("X-Accel-Buffering", "no")
-	write := func(payload string) error {
+	write := func(payload []byte) error {
 		if err := streamCtx.Err(); err != nil {
 			return err
 		}
 		if err := controller.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 			return err
 		}
-		if _, err := c.Writer.WriteString(payload); err != nil {
+		if _, err := c.Writer.Write(payload); err != nil {
 			return err
 		}
 		if err := controller.Flush(); err != nil {
@@ -146,12 +147,20 @@ func serveLogStream(c *gin.Context, heartbeat, writeTimeout time.Duration) {
 		}
 		return controller.SetWriteDeadline(time.Time{})
 	}
+	var batch []byte
 	event := func(name string, id uint64, data any) error {
 		encoded, err := json.Marshal(data)
 		if err != nil {
 			return err
 		}
-		return write(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", id, name, encoded))
+		batch = fmt.Appendf(batch, "id: %d\nevent: %s\ndata: %s\n\n", id, name, encoded)
+		// 仅合并历史日志，达到阈值或收到页尾游标时一次写出完整事件。
+		if replay != nil && name == "log" && len(batch) < replayBatchBytes {
+			return nil
+		}
+		err = write(batch)
+		batch = batch[:0]
+		return err
 	}
 	cursor := snapshot.Retention.NewestID
 	if options.After != nil {
@@ -180,7 +189,6 @@ func serveLogStream(c *gin.Context, heartbeat, writeTimeout time.Duration) {
 				if err := event("log", entry.ID, entry); err != nil {
 					return
 				}
-				cursor = entry.ID
 			}
 			cursor = page.NextAfter
 			if err := event("cursor", cursor, gin.H{"after": cursor}); err != nil {
@@ -190,6 +198,8 @@ func serveLogStream(c *gin.Context, heartbeat, writeTimeout time.Duration) {
 				break
 			}
 		}
+		replay = nil
+		batch = nil
 	}
 	// 补发结束后立即释放文件描述符，不让长连接无限保留已轮转的旧文件。
 	snapshot.Close()
@@ -216,7 +226,7 @@ func serveLogStream(c *gin.Context, heartbeat, writeTimeout time.Duration) {
 				}
 			}
 		case <-ticker.C:
-			if err := write(": heartbeat\n\n"); err != nil {
+			if err := write([]byte(": heartbeat\n\n")); err != nil {
 				return
 			}
 			if err := event("cursor", cursor, gin.H{"after": cursor}); err != nil {
