@@ -19,10 +19,11 @@ import (
 type MetadataSource string
 
 const (
-	TMDBMetadataConcurrency                = 4
-	MetadataSourceTMDB      MetadataSource = "tmdb"
-	MetadataSourceTVDB      MetadataSource = "tvdb"
-	MetadataSourceBangumi   MetadataSource = "bangumi"
+	TMDBMetadataConcurrency                   = 4
+	BangumiMetadataConcurrency                = 2
+	MetadataSourceTMDB         MetadataSource = "tmdb"
+	MetadataSourceTVDB         MetadataSource = "tvdb"
+	MetadataSourceBangumi      MetadataSource = "bangumi"
 )
 
 var (
@@ -77,7 +78,7 @@ func SupplementExhausted(ctx context.Context) bool {
 var metadataSources = map[MetadataSource]*metadataGate{
 	MetadataSourceTMDB:    newMetadataGate(TMDBMetadataConcurrency),
 	MetadataSourceTVDB:    newMetadataGate(2),
-	MetadataSourceBangumi: newMetadataGate(2),
+	MetadataSourceBangumi: newMetadataGate(BangumiMetadataConcurrency),
 }
 
 type metadataGate struct {
@@ -116,7 +117,7 @@ func (g *metadataGate) checkAdmission(ctx context.Context, waitUntil time.Time) 
 }
 
 func (g *metadataGate) acquire(ctx context.Context) (func(), error) {
-	// 剧内等待与来源队列共用同一截止时间。
+	// 批次内等待与来源队列共用同一截止时间。
 	waitUntil := time.Now().Add(g.maxWait)
 	var timeout <-chan time.Time
 	if batch, ok := ctx.Value(seasonBatchKey{}).(chan struct{}); ok {

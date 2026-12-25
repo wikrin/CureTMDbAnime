@@ -237,7 +237,7 @@ func (b *BangumiAPIClient) invoke(ctx context.Context, method, endpoint string, 
 		return nil, fmt.Errorf("JSON 响应体解码错误: %w", err)
 	}
 
-	if method == http.MethodGet {
+	if method == http.MethodGet && result != nil {
 		b.cache.Set(cacheKey, result, cache.DefaultExpiration)
 	}
 
@@ -372,7 +372,14 @@ func (b *BangumiAPIClient) Subjects(ctx context.Context, bid int) ([]map[string]
 
 // 获取条目的剧集列表
 func (b *BangumiAPIClient) Episodes(ctx context.Context, bid int) ([]map[string]any, error) {
+	return b.episodes(ctx, bid, 0)
+}
+
+func (b *BangumiAPIClient) episodes(ctx context.Context, bid, limit int) ([]map[string]any, error) {
 	endpoint := fmt.Sprintf(b.urls["episodes"], bid)
+	if limit > 0 {
+		endpoint += "&limit=" + strconv.Itoa(limit)
+	}
 	resp, err := b.invoke(ctx, http.MethodGet, endpoint, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("剧集: 获取 Bangumi ID '%d' 剧集列表失败: %w", bid, err)
@@ -459,13 +466,29 @@ func bangumiEpisodeCount(detail map[string]any) (count int, estimated bool) {
 	return DefaultEpisodeCount, true
 }
 
+// 构建时同一部剧串行查详情，避免占满共享队列。普通查询可并发两条，结果均按续集顺序返回。
+func (b *BangumiAPIClient) sequelDetails(ctx context.Context, ids []int) ([]map[string]any, error) {
+	limit := net.BangumiMetadataConcurrency
+	if net.HasMetadataBudget(ctx) {
+		limit = 1
+	}
+	return net.FetchBatch(ctx, len(ids), limit, func(ctx context.Context, i int) (map[string]any, error) {
+		detail, err := b.Detail(ctx, ids[i])
+		if err != nil {
+			return nil, fmt.Errorf("Bangumi ID %d 详情查询失败: %w", ids[i], err)
+		}
+		if detail == nil {
+			return nil, fmt.Errorf("Bangumi ID %d 详情为空", ids[i])
+		}
+		return detail, nil
+	})
+}
+
 // 处理 Bangumi 条目以创建 SeriesEntry
 func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) (*model.SeriesEntry, error) {
 	if item == nil {
 		return nil, nil
 	}
-
-	bgmSeasons := make(map[int]*model.SeasonEntry)
 
 	sids, err := b.GetAllSequels(ctx, int(item[BangumiResponseID].(float64)))
 	if err != nil {
@@ -477,13 +500,17 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 		return nil, nil
 	}
 
-	for _, sid := range sids {
-		detail, err := b.Detail(ctx, sid)
-		if err != nil {
-			return nil, fmt.Errorf("Bangumi ID %d 详情查询失败: %w", sid, err)
-		} else if detail == nil {
-			return nil, fmt.Errorf("Bangumi ID %d 详情为空", sid)
-		} else if detail[BangumiPlatform] != nil && ForbiddenBangumiPlatforms.Contains(detail[BangumiPlatform].(string)) {
+	details, err := b.sequelDetails(ctx, sids)
+	if err != nil {
+		return nil, err
+	}
+	bgmSeasons := make(map[int]*model.SeasonEntry)
+	for i, detail := range details {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sid := sids[i]
+		if ForbiddenBangumiPlatforms.Contains(collection.GetString(detail, BangumiPlatform)) {
 			logger.Info("%s ID=%d, %s in %s, 跳过处理", detail[BangumiNameCN], sid, detail[BangumiPlatform], ForbiddenBangumiPlatforms.ToSlice())
 			continue
 		}
@@ -558,7 +585,7 @@ func (b *BangumiAPIClient) SeasonInfo(ctx context.Context, item map[string]any) 
 
 // 判断首集的 sort 和 ep 值是否相等
 func (b *BangumiAPIClient) IsFirstEpisodeSequential(ctx context.Context, sid int) (bool, error) {
-	episodes, err := b.Episodes(ctx, sid)
+	episodes, err := b.episodes(ctx, sid, 1)
 	if err != nil {
 		return false, fmt.Errorf("Bangumi ID '%d' 比较顺序号序与剧集号失败: 获取剧集失败: %w", sid, err)
 	}

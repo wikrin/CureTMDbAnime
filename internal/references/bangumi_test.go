@@ -3,10 +3,13 @@ package references
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/model"
@@ -144,6 +147,157 @@ func TestBangumiEpisodeCountProvenance(t *testing.T) {
 			count, estimated := bangumiEpisodeCount(tt.detail)
 			if count != tt.wantCount || estimated != tt.estimated {
 				t.Fatalf("bangumiEpisodeCount(%#v) = (%d, %t), want (%d, %t)", tt.detail, count, estimated, tt.wantCount, tt.estimated)
+			}
+		})
+	}
+}
+
+func TestBangumiFirstEpisodeAndFullListUseSeparateCacheEntries(t *testing.T) {
+	var firstHits, fullHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if r.URL.Path != "/v0/episodes" || query.Get("subject_id") != "42" {
+			t.Errorf("unexpected episodes request: %s", r.URL)
+		}
+		if query.Has("limit") {
+			if query.Get("limit") != "1" {
+				t.Errorf("unexpected episode limit: %s", r.URL)
+			}
+			firstHits.Add(1)
+			w.Write([]byte(`{"data":[{"sort":1,"ep":1}]}`))
+			return
+		}
+		fullHits.Add(1)
+		w.Write([]byte(`{"data":[{"sort":1,"ep":1},{"sort":2,"ep":2}]}`))
+	}))
+	defer server.Close()
+	client := NewBangumiAPIClient()
+	client.baseURL = server.URL + "/"
+	for range 2 {
+		sequential, err := client.IsFirstEpisodeSequential(t.Context(), 42)
+		if err != nil || !sequential {
+			t.Fatalf("IsFirstEpisodeSequential() = %t, %v", sequential, err)
+		}
+		episodes, err := client.Episodes(t.Context(), 42)
+		if err != nil || len(episodes) != 2 {
+			t.Fatalf("Episodes() = %#v, %v", episodes, err)
+		}
+	}
+	if firstHits.Load() != 1 || fullHits.Load() != 1 {
+		t.Fatalf("upstream calls: first=%d full=%d", firstHits.Load(), fullHits.Load())
+	}
+}
+
+func TestBangumiSeasonInfoKeepsSequelOrderAndCachesDetails(t *testing.T) {
+	thirdStarted := make(chan struct{})
+	var active, hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/subjects") {
+			if r.URL.Path == "/v0/subjects/1/subjects" {
+				w.Write([]byte(`[{"id":2,"relation":"续集"},{"id":3,"relation":"续集"},{"id":4,"relation":"续集"}]`))
+			} else {
+				w.Write([]byte(`[]`))
+			}
+			return
+		}
+		if r.URL.Path == "/v0/episodes" {
+			if r.URL.Query().Get("subject_id") != "2" {
+				t.Errorf("unexpected first episode check: %s", r.URL)
+			}
+			w.Write([]byte(`{"data":[{"sort":1,"ep":1}]}`))
+			return
+		}
+		hits.Add(1)
+		if active.Add(1) > 2 {
+			t.Error("more than two concurrent detail calls")
+		}
+		defer active.Add(-1)
+		switch r.URL.Path {
+		case "/v0/subjects/1":
+			// 第二条详情完成并开始查询第三条后，才返回第一条。
+			select {
+			case <-thirdStarted:
+			case <-r.Context().Done():
+				return
+			}
+			w.Write([]byte(`{"name_cn":"前篇","eps":10}`))
+		case "/v0/subjects/2":
+			w.Write([]byte(`{"name_cn":"后篇","eps":11}`))
+		case "/v0/subjects/3":
+			close(thirdStarted)
+			w.Write([]byte(`{"name_cn":"第三季","eps":12}`))
+		case "/v0/subjects/4":
+			w.Write([]byte(`{"platform":"OVA"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := NewBangumiAPIClient()
+	client.baseURL = server.URL + "/"
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for range 2 {
+		entry, err := client.SeasonInfo(ctx, map[string]any{"id": float64(1)})
+		if err != nil || entry == nil || len(entry.Seasons) != 3 {
+			t.Fatalf("SeasonInfo() = %#v, %v", entry, err)
+		}
+		for i, season := range entry.Seasons {
+			if season.SeasonNumber != i+1 || season.EpisodeCount != 10+i {
+				t.Fatalf("season %d = %#v", i+1, season)
+			}
+		}
+	}
+	if hits.Load() != 4 {
+		t.Fatalf("detail calls = %d, want 4", hits.Load())
+	}
+}
+
+func TestBangumiSequelDetailsCancelOnError(t *testing.T) {
+	for _, mode := range []string{"empty detail", "caller cancellation"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			started, stopped := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v0/subjects/1":
+					close(started)
+					<-r.Context().Done()
+					close(stopped)
+				case "/v0/subjects/2":
+					select {
+					case <-started:
+					case <-r.Context().Done():
+						return
+					}
+					if mode == "caller cancellation" {
+						cancel()
+						<-r.Context().Done()
+						return
+					}
+					w.Write([]byte("null"))
+				default:
+					t.Errorf("unexpected detail after failure: %s", r.URL)
+				}
+			}))
+			defer server.Close()
+			defer cancel()
+			client := NewBangumiAPIClient()
+			client.baseURL = server.URL + "/"
+			details, err := client.sequelDetails(ctx, []int{1, 2, 3})
+			if err == nil || details != nil || client.cache.ItemCount() != 0 {
+				t.Fatalf("details = %#v, error = %v, cached = %d", details, err, client.cache.ItemCount())
+			}
+			if mode == "caller cancellation" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller cancellation lost: %v", err)
+			}
+			if mode == "empty detail" && !strings.Contains(err.Error(), "Bangumi ID 2 详情为空") {
+				t.Fatalf("original failure lost: %v", err)
+			}
+			select {
+			case <-stopped:
+			case <-time.After(time.Second):
+				t.Fatal("in-flight sibling was not canceled")
 			}
 		})
 	}
