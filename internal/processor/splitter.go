@@ -595,14 +595,13 @@ func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbI
 }
 
 type seasonBuildInput struct {
-	seasonCount int
 	seasons     []map[string]any
-	episodeByID map[string]map[string]any
+	episodeByID map[model.IntPair]map[string]any
 }
 
 type preparedEpisodeTimeline struct {
-	episodes    []map[string]any
-	episodeByID map[string]map[string]any
+	episodes    []timelineEpisode
+	episodeByID map[model.IntPair]map[string]any
 }
 
 type seasonMappingResult struct {
@@ -630,10 +629,7 @@ func (ss *SeasonSplitter) buildLogicSeries(ctx context.Context, tmdbID int, tvSh
 	if err != nil {
 		return nil, err
 	}
-	timeline, err := ss.prepareEpisodeTimeline(buildInput)
-	if err != nil {
-		return nil, err
-	}
+	timeline := prepareEpisodeTimeline(buildInput)
 	mapping, err := ss.assignEpisodesToSeasons(ctx, tmdbID, tvShow, series, timeline)
 	if err != nil {
 		return nil, err
@@ -658,7 +654,7 @@ func (ss *SeasonSplitter) loadSeasonBuildInput(ctx context.Context, tmdbID int, 
 		return seasonBuildInput{}, err
 	}
 
-	episodeByID := make(map[string]map[string]any)
+	episodeByID := make(map[model.IntPair]map[string]any)
 	if series.HasAnySpecialSeason() {
 		seasonDetail, err := ss.upstreamTMDB.GetSeasonDetail(ctx, tmdbID, 0, params)
 		if err != nil {
@@ -672,28 +668,21 @@ func (ss *SeasonSplitter) loadSeasonBuildInput(ctx context.Context, tmdbID int, 
 			return seasonBuildInput{}, fmt.Errorf("special season: missing episode data")
 		}
 		for _, episode := range episodesData {
-			seasonNum := collection.GetInt(episode, "season_number")
-			episodeNum := collection.GetInt(episode, "episode_number")
-			if seasonNum >= 0 {
-				key := fmt.Sprintf("S%dE%d", seasonNum, episodeNum)
+			if key := originalKey(episode); key.Season >= 0 {
 				episodeByID[key] = episode
 			}
 		}
 	}
-	return seasonBuildInput{seasonCount: maxSeason, seasons: seasons, episodeByID: episodeByID}, nil
+	return seasonBuildInput{seasons: seasons, episodeByID: episodeByID}, nil
 }
 
 // 统一去重、展开和排序，让后续映射只处理一条集数时间线。
-func (ss *SeasonSplitter) prepareEpisodeTimeline(input seasonBuildInput) (preparedEpisodeTimeline, error) {
-	if input.seasonCount > 1 {
-		input.seasons = RemoveDuplicateEpisodes(input.seasons)
+func prepareEpisodeTimeline(input seasonBuildInput) preparedEpisodeTimeline {
+	seasons := datedSeasons(input.seasons)
+	if len(seasons) > 1 {
+		removeDuplicates(seasons)
 	}
-
-	episodes, err := ss.flattenAndSortEpisodes(input.seasons)
-	if err != nil {
-		return preparedEpisodeTimeline{}, err
-	}
-	return preparedEpisodeTimeline{episodes: episodes, episodeByID: input.episodeByID}, nil
+	return preparedEpisodeTimeline{episodes: flattenAndSortEpisodes(seasons), episodeByID: input.episodeByID}
 }
 
 // 按参照集数填充显式映射，并将多出的 TMDb 集数分配到后续季。
@@ -727,8 +716,8 @@ func (ss *SeasonSplitter) assignEpisodesToSeasons(ctx context.Context, tmdbID in
 	var supplement supplementResult
 	seasonIdx, overflowCount, tailOrder := 0, 0, 0
 	for i, ep := range timelineData.episodes {
-		key := originalKey(ep)
-		timelineData.episodeByID[fmt.Sprintf("S%dE%d", key.Season, key.Episode)] = ep
+		key := originalKey(ep.raw)
+		timelineData.episodeByID[key] = ep.raw
 		if included[key] {
 			continue
 		}
@@ -784,7 +773,7 @@ func (ss *SeasonSplitter) assignEpisodesToSeasons(ctx context.Context, tmdbID in
 }
 
 // 组装 LogicSeason 元数据；持久化边界由主流程在上下文检查后执行。
-func (ss *SeasonSplitter) addMappedSeasons(ctx context.Context, tmdbID int, logicSeries *model.LogicSeries, mapping seasonMappingResult, episodeByID map[string]map[string]any, params url.Values) error {
+func (ss *SeasonSplitter) addMappedSeasons(ctx context.Context, tmdbID int, logicSeries *model.LogicSeries, mapping seasonMappingResult, episodeByID map[model.IntPair]map[string]any, params url.Values) error {
 	for _, number := range mapping.seasonNumbers {
 		episodes := mapping.episodesBySeason[number]
 		if len(episodes) == 0 {
@@ -843,26 +832,54 @@ func completenessScore(episode map[string]any) int {
 	return score
 }
 
-// 跨季按播出日期去重。同季一天播出多集时，按各季当天的原始顺序逐一配对。
-func RemoveDuplicateEpisodes(seasons []map[string]any) []map[string]any {
-	type airSlot struct {
-		date  string
-		order int
+type timelineSeason struct {
+	raw      map[string]any
+	episodes []timelineEpisode
+}
+
+func datedSeasons(raw []map[string]any) []timelineSeason {
+	seasons := make([]timelineSeason, len(raw))
+	for i, season := range raw {
+		seasons[i] = timelineSeason{raw: season, episodes: datedEpisodes(getEpisodesAsMapSlice(season["episodes"]))}
 	}
+	return seasons
+}
+
+// RemoveDuplicateEpisodes 保留原始接口的季、集结构并略过空季。
+func RemoveDuplicateEpisodes(seasons []map[string]any) []map[string]any {
+	dated := datedSeasons(seasons)
+	removeDuplicates(dated)
+	result := seasons[:0]
+	for _, season := range dated {
+		if len(season.episodes) == 0 {
+			continue
+		}
+		episodes := make([]map[string]any, len(season.episodes))
+		for i, ep := range season.episodes {
+			episodes[i] = ep.raw
+		}
+		season.raw["episodes"] = episodes
+		result = append(result, season.raw)
+	}
+	return result
+}
+
+// 跨季按播出日期去重。同季一天播出多集时，按各季当天的原始顺序逐一配对。
+func removeDuplicates(seasons []timelineSeason) {
+	type airSlot struct{ day, order int }
 	groups := make(map[airSlot][]augmentedEpisode)
-	orders := make(map[string]int)
+	orders := make(map[int]int)
 	for seasonIdx, season := range seasons {
 		clear(orders)
-		seasonNum := collection.GetInt(season, "season_number")
-		for epIdx, episode := range getEpisodesAsMapSlice(season["episodes"]) {
-			date := validEpisodeDate(episode)
-			if date == "" {
+		seasonNum := collection.GetInt(season.raw, "season_number")
+		for epIdx, episode := range season.episodes {
+			if episode.day == missingAirDay {
 				continue
 			}
-			key := airSlot{date, orders[date]}
-			orders[date]++
+			key := airSlot{episode.day, orders[episode.day]}
+			orders[episode.day]++
 			groups[key] = append(groups[key], augmentedEpisode{
-				Episode:           episode,
+				Episode:           episode.raw,
 				OriginalSeasonIdx: seasonIdx,
 				OriginalEpIdx:     epIdx,
 				SeasonNumber:      seasonNum,
@@ -916,26 +933,15 @@ func RemoveDuplicateEpisodes(seasons []map[string]any) []map[string]any {
 		}
 	}
 
-	// 根据 slotsToRemove 过滤剧集，并原地压缩 seasons
-	writeIdx := 0
 	for seasonIdx, season := range seasons {
-		filteredEpisodes := make([]map[string]any, 0)
-		for epIdx, episode := range getEpisodesAsMapSlice(season["episodes"]) {
-			if slotsToRemove[struct{ SeasonIdx, EpIdx int }{seasonIdx, epIdx}] {
-				continue
+		kept := season.episodes[:0]
+		for epIdx, episode := range season.episodes {
+			if !slotsToRemove[struct{ SeasonIdx, EpIdx int }{seasonIdx, epIdx}] {
+				kept = append(kept, episode)
 			}
-			filteredEpisodes = append(filteredEpisodes, episode)
 		}
-		if len(filteredEpisodes) == 0 {
-			continue // 空季直接跳过
-		}
-
-		season["episodes"] = filteredEpisodes
-		seasons[writeIdx] = season
-		writeIdx++
+		seasons[seasonIdx].episodes = kept
 	}
-
-	return seasons[:writeIdx]
 }
 
 func getEpisodesAsMapSlice(episodesField any) []map[string]any {
@@ -962,43 +968,37 @@ func getEpisodesAsMapSlice(episodesField any) []map[string]any {
 }
 
 // 展平并按播出日期排序所有季剧集
-func (ss *SeasonSplitter) flattenAndSortEpisodes(rawSeasons []map[string]any) ([]map[string]any, error) {
-	var allEpisodes []map[string]any
-
-	for _, season := range rawSeasons {
-		seasonNumber := collection.GetInt(season, "season_number")
-		for _, ep := range getEpisodesAsMapSlice(season["episodes"]) {
-			ep["season_number"] = seasonNumber
-			allEpisodes = append(allEpisodes, ep)
+func flattenAndSortEpisodes(seasons []timelineSeason) []timelineEpisode {
+	total := 0
+	for _, season := range seasons {
+		total += len(season.episodes)
+	}
+	allEpisodes := make([]timelineEpisode, 0, total)
+	for _, season := range seasons {
+		seasonNumber := collection.GetInt(season.raw, "season_number")
+		for _, ep := range season.episodes {
+			ep.raw["season_number"] = seasonNumber
 		}
+		allEpisodes = append(allEpisodes, season.episodes...)
 	}
 
 	// 并发抓取的完成顺序不能决定同日剧集或无日期剧集的排序。
-	// 位置完全相同时，稳定排序保留原始来源顺序。
 	sort.SliceStable(allEpisodes, func(i, j int) bool {
 		left, right := allEpisodes[i], allEpisodes[j]
-		dateI, dateJ := validEpisodeDate(left), validEpisodeDate(right)
-		if dateI != dateJ {
-			if dateI == "" {
-				return false
-			}
-			if dateJ == "" {
-				return true
-			}
-			return dateI < dateJ
+		if left.day != right.day {
+			return left.day < right.day
 		}
 		for _, key := range []string{"season_number", "episode_number", "id"} {
-			if a, b := collection.GetInt(left, key), collection.GetInt(right, key); a != b {
+			if a, b := collection.GetInt(left.raw, key), collection.GetInt(right.raw, key); a != b {
 				return a < b
 			}
 		}
 		return false
 	})
-
-	return allEpisodes, nil
+	return allEpisodes
 }
 
-func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, tmdbID int, rawEpLookup map[string]map[string]any,
+func (ss *SeasonSplitter) getFirstEpisodeMetadata(ctx context.Context, tmdbID int, rawEpLookup map[model.IntPair]map[string]any,
 	epMap map[int]*model.EpisodeMap, params url.Values) (airDate string, posterPath *string, err error) {
 	if len(epMap) == 0 {
 		return "", nil, nil
@@ -1044,12 +1044,10 @@ func (ss *SeasonSplitter) getMovieMetadata(ctx context.Context, tmdbID int, para
 }
 
 // 获取剧集类型的元数据
-func (ss *SeasonSplitter) getEpisodeMetadata(rawEpLookup map[string]map[string]any,
+func (ss *SeasonSplitter) getEpisodeMetadata(rawEpLookup map[model.IntPair]map[string]any,
 	firstEpMap *model.EpisodeMap,
 ) (airDate string, posterPath *string) {
-	lookupKey := fmt.Sprintf("S%dE%d", *firstEpMap.SeasonNumber, *firstEpMap.EpisodeNumber)
-
-	if foundEp, ok := rawEpLookup[lookupKey]; ok {
+	if foundEp, ok := rawEpLookup[firstEpMap.MappingKey()]; ok {
 		return collection.GetString(foundEp, "air_date"),
 			collection.GetStringPtr(foundEp, "still_path")
 	}

@@ -75,7 +75,9 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/3/tv/7/season/0":
-			_ = json.NewEncoder(w).Encode(rawTestSeason(0, 1))
+			season := rawTestSeason(0, 1)
+			season["episodes"].([]map[string]any)[0]["still_path"] = "/special.jpg"
+			_ = json.NewEncoder(w).Encode(season)
 		case "/3/tv/7/season/1":
 			season := rawTestSeason(1, 2)
 			season["episodes"].([]map[string]any)[0]["still_path"] = "/local.jpg"
@@ -96,6 +98,7 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, logic.Seasons, 3)
 	require.Equal(t, 0, logic.Seasons[0].EpisodesMap[1].SeasonNum())
+	require.Equal(t, "/special.jpg", *logic.Seasons[0].PosterPath)
 	require.Equal(t, 99, *logic.Seasons[1].EpisodesMap[1].TMDBID)
 	require.Equal(t, poster, *logic.Seasons[1].PosterPath)
 	require.Empty(t, *logic.Seasons[1].AirDate)

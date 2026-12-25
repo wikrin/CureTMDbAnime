@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"math"
 	"sort"
 	"time"
 
@@ -14,32 +15,54 @@ type episodeCadence struct {
 	gaps                                       []int // gaps[i] 是第 i 集与其直接前一集的间隔，日期缺失时为零
 }
 
-func validEpisodeDate(episode map[string]any) string {
-	date := collection.GetString(episode, "air_date")
-	if _, err := time.Parse(time.DateOnly, date); err != nil {
+// 统一使用 UTC 日序；无效日期排在所有有效日期之后。
+const missingAirDay = math.MaxInt
+
+type timelineEpisode struct {
+	raw map[string]any
+	day int
+}
+
+func airDay(date string) int {
+	parsed, err := time.Parse(time.DateOnly, date)
+	if err != nil {
+		return missingAirDay
+	}
+	return int(parsed.Unix() / (24 * 60 * 60))
+}
+
+func datedEpisodes(episodes []map[string]any) []timelineEpisode {
+	result := make([]timelineEpisode, len(episodes))
+	for i, episode := range episodes {
+		result[i] = timelineEpisode{raw: episode, day: airDay(collection.GetString(episode, "air_date"))}
+	}
+	return result
+}
+
+func (e timelineEpisode) date() string {
+	if e.day == missingAirDay {
 		return ""
 	}
-	return date
+	return collection.GetString(e.raw, "air_date")
 }
 
 func (c episodeCadence) longGap(days int) bool {
 	return c.medianDays > 0 && float64(days) > max(28, 4*c.medianDays)
 }
 
-func analyzeEpisodeCadence(episodes []map[string]any) episodeCadence {
+func analyzeEpisodeCadence(episodes []timelineEpisode) episodeCadence {
 	result := episodeCadence{gaps: make([]int, len(episodes))}
-	var last time.Time
+	last := missingAirDay
 	sorted := make([]int, 0, len(episodes))
 	for i, episode := range episodes {
-		d, err := time.Parse(time.DateOnly, collection.GetString(episode, "air_date"))
-		if err != nil {
+		if episode.day == missingAirDay {
 			result.missing++
-			last = time.Time{}
+			last = missingAirDay
 			continue
 		}
 		result.dated++
-		if !last.IsZero() {
-			days := int(d.Sub(last).Hours() / 24)
+		if last != missingAirDay {
+			days := episode.day - last
 			if days == 0 {
 				result.sameDay++
 			} else if days > 0 {
@@ -47,7 +70,7 @@ func analyzeEpisodeCadence(episodes []map[string]any) episodeCadence {
 				sorted = append(sorted, days)
 			}
 		}
-		last = d
+		last = episode.day
 	}
 	if len(sorted) == 0 {
 		return result

@@ -12,7 +12,7 @@ import (
 
 // 下标始终指向去重后的 TMDB 正片。电影、特别篇和跨剧引用不占正片位置。
 type seasonTimeline struct {
-	episodes          []map[string]any
+	episodes          []timelineEpisode
 	cadence           episodeCadence
 	start, lastSeason int
 	excluded          map[model.IntPair]bool
@@ -28,7 +28,7 @@ func (t *seasonTimeline) originalStart(i int) bool {
 	if i == 0 {
 		return false
 	}
-	current, previous := originalKey(t.episodes[i]), originalKey(t.episodes[i-1])
+	current, previous := originalKey(t.episodes[i].raw), originalKey(t.episodes[i-1].raw)
 	return current.Season > previous.Season && current.Episode == 1
 }
 
@@ -43,29 +43,20 @@ type seasonCut struct {
 // 只把唯一对应的首播日（允许跨时区相差一天）当成外部边界。
 // 同日批量上线时仅 TVDB 已对齐的累计集数可以消歧。
 func (t *seasonTimeline) matchDate(date string, offset int) int {
-	day, err := time.Parse(time.DateOnly, date)
-	if err != nil {
+	day := airDay(date)
+	if day == missingAirDay {
 		return -1
 	}
-	from, to := day.AddDate(0, 0, -1).Format(time.DateOnly), day.AddDate(0, 0, 1).Format(time.DateOnly)
-	if offset >= 0 && offset < len(t.episodes) && collection.GetString(t.episodes[offset], "air_date") == date {
+	if offset >= 0 && offset < len(t.episodes) && t.episodes[offset].day == day {
 		return offset
 	}
-	// 排序时无效日期排在末尾。只查找日期窗口中的候选，无需反复遍历全剧。
-	first := sort.Search(len(t.episodes), func(i int) bool {
-		d := validEpisodeDate(t.episodes[i])
-		return d == "" || d >= from
-	})
-	if first == len(t.episodes) {
+	// 无效日期的日序为最大整数，自然排除在候选窗口外。
+	first := sort.Search(len(t.episodes), func(i int) bool { return t.episodes[i].day >= day-1 })
+	if first == len(t.episodes) || t.episodes[first].day > day+1 {
 		return -1
 	}
-	if d := validEpisodeDate(t.episodes[first]); d == "" || d > to {
+	if first+1 < len(t.episodes) && t.episodes[first+1].day <= day+1 {
 		return -1
-	}
-	if first+1 < len(t.episodes) {
-		if d := validEpisodeDate(t.episodes[first+1]); d != "" && d <= to {
-			return -1
-		}
 	}
 	return first
 }
@@ -97,7 +88,7 @@ func (t *seasonTimeline) tvdbCuts(entry *model.SeriesEntry) []seasonCut {
 				index = offset
 			}
 		}
-		if index >= t.start && index > 0 && !t.excluded[originalKey(t.episodes[index])] {
+		if index >= t.start && index > 0 && !t.excluded[originalKey(t.episodes[index].raw)] {
 			if len(result) > 0 && index <= result[len(result)-1].index {
 				break
 			}
@@ -123,7 +114,7 @@ func (t *seasonTimeline) bangumiCuts(hints []references.SeasonHint) ([]seasonCut
 	positions := make(map[int]references.SeasonHint)
 	for _, hint := range hints {
 		i := t.matchDate(hint.Date, -1)
-		if i < t.start || i <= 0 || t.excluded[originalKey(t.episodes[i])] {
+		if i < t.start || i <= 0 || t.excluded[originalKey(t.episodes[i].raw)] {
 			continue
 		}
 		if hint.Continuation || hint.Number == t.lastSeason {
@@ -171,7 +162,7 @@ func (t *seasonTimeline) strongHiatus(i int, primary *seriesReference) bool {
 		return false
 	}
 	// 连续编号的正片才可推断，避免被显式引用、缺集或批量上线误导。
-	a, b := originalKey(t.episodes[i-1]), originalKey(t.episodes[i])
+	a, b := originalKey(t.episodes[i-1].raw), originalKey(t.episodes[i].raw)
 	if a.Season != b.Season || a.Episode+1 != b.Episode || t.excluded[a] {
 		return false
 	}
@@ -185,7 +176,7 @@ func (t *seasonTimeline) strongHiatus(i int, primary *seriesReference) bool {
 			}
 		}
 	}
-	kind := collection.GetString(t.episodes[i-1], "episode_type")
+	kind := collection.GetString(t.episodes[i-1].raw, "episode_type")
 	if kind == "mid_season_finale" || kind == "mid-season finale" {
 		return false
 	}
@@ -213,7 +204,7 @@ func (t *seasonTimeline) localCuts(ref *seriesReference, cuts []seasonCut, conti
 		from = last.index + max(1, last.expected)
 	}
 	for i := from; i < len(t.episodes); i++ {
-		if continued[i] || t.excluded[originalKey(t.episodes[i])] {
+		if continued[i] || t.excluded[originalKey(t.episodes[i].raw)] {
 			continue
 		}
 		switch {
@@ -234,7 +225,7 @@ func (t *seasonTimeline) needsLookup(cuts []seasonCut) bool {
 	}
 	remaining := 0
 	for i := from; i < len(t.episodes); i++ {
-		if t.excluded[originalKey(t.episodes[i])] {
+		if t.excluded[originalKey(t.episodes[i].raw)] {
 			continue
 		}
 		remaining++
@@ -246,10 +237,10 @@ func (t *seasonTimeline) needsLookup(cuts []seasonCut) bool {
 }
 
 func (t *seasonTimeline) dateRange() (string, string) {
-	first := validEpisodeDate(t.episodes[t.start])
+	first := t.episodes[t.start].date()
 	if first == "" {
 		return "", ""
 	}
-	end := sort.Search(len(t.episodes)-t.start, func(i int) bool { return validEpisodeDate(t.episodes[t.start+i]) == "" })
-	return first, validEpisodeDate(t.episodes[t.start+end-1])
+	end := sort.Search(len(t.episodes)-t.start, func(i int) bool { return t.episodes[t.start+i].day == missingAirDay })
+	return first, t.episodes[t.start+end-1].date()
 }

@@ -31,7 +31,7 @@ func TestAnalyzeEpisodeCadence(t *testing.T) {
 			for _, date := range tc.dates {
 				episodes = append(episodes, map[string]any{"air_date": date})
 			}
-			got := analyzeEpisodeCadence(episodes)
+			got := analyzeEpisodeCadence(datedEpisodes(episodes))
 			got.gaps = nil
 			require.Equal(t, tc.want, got)
 		})
@@ -39,11 +39,11 @@ func TestAnalyzeEpisodeCadence(t *testing.T) {
 }
 
 func TestCadencePreservesBreakLocations(t *testing.T) {
-	c := analyzeEpisodeCadence([]map[string]any{
+	c := analyzeEpisodeCadence(datedEpisodes([]map[string]any{
 		{"air_date": "2024-01-01"}, {"air_date": "2024-01-08"}, {"air_date": "2024-02-05"},
 		{"air_date": "2024-03-11"}, {"air_date": "2024-03-18"}, {"air_date": "2024-03-25"},
 		{}, {"air_date": "2025-03-25"},
-	})
+	}))
 	require.Equal(t, []int{0, 7, 28, 35, 7, 7, 0, 0}, c.gaps)
 	require.False(t, c.longGap(c.gaps[2]))
 	require.True(t, c.longGap(c.gaps[3]))
@@ -91,7 +91,6 @@ func TestCrossSeasonDoubleReleaseAndUnknownDates(t *testing.T) {
 }
 
 func TestFlattenAndSortEpisodesDeterministicTiesAndMissing(t *testing.T) {
-	ss := &SeasonSplitter{}
 	for _, reverse := range []bool{false, true} {
 		first := map[string]any{"season_number": float64(1), "episodes": []map[string]any{
 			{"episode_number": 3, "air_date": ""}, {"episode_number": 2, "air_date": "2024-01-01"}, {"episode_number": 1, "air_date": "2024-01-01"},
@@ -103,11 +102,10 @@ func TestFlattenAndSortEpisodesDeterministicTiesAndMissing(t *testing.T) {
 		if reverse {
 			seasons[0], seasons[1] = seasons[1], seasons[0]
 		}
-		episodes, err := ss.flattenAndSortEpisodes(seasons)
-		require.NoError(t, err)
+		episodes := flattenAndSortEpisodes(datedSeasons(seasons))
 		var slots []string
 		for _, ep := range episodes {
-			slots = append(slots, fmt.Sprintf("%d/%d", collection.GetInt(ep, "season_number"), collection.GetInt(ep, "episode_number")))
+			slots = append(slots, fmt.Sprintf("%d/%d", collection.GetInt(ep.raw, "season_number"), collection.GetInt(ep.raw, "episode_number")))
 		}
 		require.Equal(t, []string{"1/1", "1/2", "2/1", "1/3", "2/2"}, slots)
 	}
@@ -135,4 +133,19 @@ func TestCadenceDiagnosticsDoNotCreateBoundariesOrRequests(t *testing.T) {
 	for order := 1; order <= 10; order++ {
 		require.Equal(t, order, logic.Seasons[0].EpisodesMap[order].EpisodeNum())
 	}
+}
+
+func TestTimelineDateWindowAndUnknownTail(t *testing.T) {
+	timeline := seasonTimeline{episodes: datedEpisodes([]map[string]any{
+		{"air_date": "1969-12-31"}, {"air_date": "1970-01-01"},
+		{"air_date": "2024-02-29"}, {"air_date": "2024-02-30"}, {},
+	})}
+	require.Equal(t, -1, timeline.matchDate("1970-01-01", -1))
+	require.Equal(t, 1, timeline.matchDate("1970-01-01", 1))
+	require.Equal(t, 2, timeline.matchDate("2024-03-01", -1))
+	require.Equal(t, -1, timeline.matchDate("2024-02-30", 3))
+	from, to := timeline.dateRange()
+	require.Equal(t, "1969-12-31", from)
+	require.Equal(t, "2024-02-29", to)
+	require.Equal(t, 1, analyzeEpisodeCadence(timeline.episodes).gaps[1])
 }

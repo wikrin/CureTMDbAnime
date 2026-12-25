@@ -129,13 +129,13 @@ func (ss *SeasonSplitter) loadBoundaries(id int, signature [32]byte, t *seasonTi
 		if !now.Before(expires) {
 			continue
 		}
-		i := slices.IndexFunc(t.episodes[next:], func(ep map[string]any) bool { return originalKey(ep) == record.Episode })
+		i := slices.IndexFunc(t.episodes[next:], func(ep timelineEpisode) bool { return originalKey(ep.raw) == record.Episode })
 		if i < 0 {
 			break
 		}
 		i += next
 		current := t.episodes[i]
-		if t.excluded[record.Episode] || record.ID != collection.GetInt(current, "id") || record.Date != validEpisodeDate(current) {
+		if t.excluded[record.Episode] || record.ID != collection.GetInt(current.raw, "id") || record.Date != current.date() {
 			break
 		}
 		cuts = append(cuts, seasonCut{index: i, source: record.Source, sourceSeason: record.SourceSeason, expected: record.Expected, expires: expires})
@@ -157,7 +157,7 @@ func (t *seasonTimeline) boundaryHistory(signature [32]byte, cuts []seasonCut) *
 			h.Expires = expires
 		}
 		h.Starts[i] = boundaryRecord{
-			Episode: originalKey(ep), ID: collection.GetInt(ep, "id"), Date: validEpisodeDate(ep),
+			Episode: originalKey(ep.raw), ID: collection.GetInt(ep.raw, "id"), Date: ep.date(),
 			Source: cut.source, SourceSeason: cut.sourceSeason, Expected: cut.expected, Expires: cut.expires,
 		}
 	}
