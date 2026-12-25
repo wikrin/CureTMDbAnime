@@ -244,8 +244,21 @@ func TestLatestAndBeforeReadersStopAfterOneExtraMatch(t *testing.T) {
 		if readers[0].calls.Load()+readers[1].calls.Load() != 1 {
 			t.Fatalf("small tail query scanned history: calls=%d/%d", readers[0].calls.Load(), readers[1].calls.Load())
 		}
+		if n := readers[0].bytesRead.Load() + readers[1].bytesRead.Load(); n > readBufferBytes {
+			t.Fatalf("small tail query read %d bytes, want at most one block", n)
+		}
 		snapshot.Close()
 	}
+}
+
+func TestReverseReaderMaxLineWithPrecedingRecords(t *testing.T) {
+	entries := readerEntries(200)
+	tail := &entries[len(entries)-1]
+	tail.Message += strings.Repeat("x", maxLineBytes-len(formatEntry(*tail)))
+	snapshot, _ := readerSnapshot(entries, 0)
+	defer snapshot.Close()
+	// 末条刚好占满最大行长，前一条的换行符落在再前一个读取块。
+	assertReaderQuery(t, snapshot, entries, QueryOptions{Limit: 2})
 }
 
 func TestForwardCursorSeeksWithoutScanningOldPrefix(t *testing.T) {

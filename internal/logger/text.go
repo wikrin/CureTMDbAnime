@@ -51,7 +51,9 @@ func parseEntry(line []byte) (Entry, error) {
 		return Entry{}, errors.New("invalid log timestamp")
 	}
 	level, rest, ok := strings.Cut(rest, "] ")
-	if !ok || !strings.HasPrefix(level, "[") || !validLevel(level[1:]) {
+	level, hasBracket := strings.CutPrefix(level, "[")
+	level = normalizeLevel(level)
+	if !ok || !hasBracket || level == "" {
 		return Entry{}, errors.New("invalid log level")
 	}
 	idField, message, ok := strings.Cut(rest, "] ")
@@ -66,7 +68,7 @@ func parseEntry(line []byte) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	return Entry{ID: id, Timestamp: timestamp, Level: strings.ToLower(level[1:]), Message: message}, nil
+	return Entry{ID: id, Timestamp: timestamp, Level: level, Message: message}, nil
 }
 
 func unescapeMessage(message string) (string, error) {

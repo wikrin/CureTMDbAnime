@@ -20,6 +20,30 @@ func TestSanitizeCredentials(t *testing.T) {
 	}
 }
 
+func TestSanitizeCredentialFormats(t *testing.T) {
+	for _, key := range []string{
+		"API_KEY", "apiKey", "Access_Token", "refresh_token", "Management_Token",
+		"token", "Authorization", "password", "proxy", "api_Key", "paſſword",
+	} {
+		if got := sanitize(key + "=示例&页=1"); got != key+"=[REDACTED]&页=1" {
+			t.Errorf("query %s: %q", key, got)
+		}
+		if got := sanitize(`"` + key + `" : "示例"`); got != `"`+key+`" : "[REDACTED]"` {
+			t.Errorf("JSON %s: %q", key, got)
+		}
+	}
+	for message, want := range map[string]string{
+		"授权 AuThOrIzAtIoN: bEaReR 示例,":   "授权 AuThOrIzAtIoN: bEaReR [REDACTED],",
+		"Authorization=Bearer 示例":        "Authorization=[REDACTED] [REDACTED]",
+		"HTTP://" + "用户:示例@example.test": "HTTP://[REDACTED]@example.test",
+		"番剧 ID=123":                      "番剧 ID=123",
+	} {
+		if got := sanitize(message); got != want {
+			t.Errorf("sanitize(%q) = %q, want %q", message, got, want)
+		}
+	}
+}
+
 func TestSanitizeUTF8AndLength(t *testing.T) {
 	for _, message := range []string{strings.Repeat("番", 2000), strings.Repeat("x", 4095) + "番", "invalid\xffUTF8"} {
 		got := sanitize(message)

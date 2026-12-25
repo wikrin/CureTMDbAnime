@@ -35,12 +35,34 @@ func TestTextFormatReadableAndRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLogLevelNormalization(t *testing.T) {
+	store := openTestStore(t, 1<<20, 2)
+	for _, level := range []string{"debug", "INFO", "WaRn", "ErRoR", "FaTaL", "İnfo"} {
+		want := strings.ToLower(level)
+		entry := appendTest(t, store, level, "test")
+		if entry.Level != want {
+			t.Errorf("append level %q: got %q", level, entry.Level)
+		}
+		line := []byte("2026-07-05T10:20:30Z [" + level + "] [id=1] test\n")
+		if parsed, err := parseEntry(line); err != nil || parsed.Level != want {
+			t.Errorf("parse level %q: got %q, err=%v", level, parsed.Level, err)
+		}
+	}
+	for _, level := range []string{"", "warn ", "unknown"} {
+		if _, err := store.Append(level, "test"); err == nil {
+			t.Errorf("accepted invalid level %q", level)
+		}
+	}
+}
+
 func TestTextParseRejectsMalformedRecords(t *testing.T) {
 	prefix := "2026-07-05T10:20:30.123Z [INFO] [id=1] "
 	for _, line := range []string{
 		"missing prefix\n",
 		"invalid-time [INFO] [id=1] message\n",
 		"2026-07-05T10:20:30Z [UNKNOWN] [id=1] message\n",
+		"2026-07-05T10:20:30Z INFO] [id=1] message\n",
+		"2026-07-05T10:20:30Z [] [id=1] message\n",
 		"2026-07-05T10:20:30Z [INFO] [id=0] message\n",
 		"2026-07-05T10:20:30Z [INFO] [id=-1] message\n",
 		"2026-07-05T10:20:30Z [INFO] [id=18446744073709551616] message\n",

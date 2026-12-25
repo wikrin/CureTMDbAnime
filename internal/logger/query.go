@@ -119,7 +119,7 @@ func (o QueryOptions) Validate() error {
 	if o.Limit < 1 || o.Limit > MaxLimit {
 		return errors.New("invalid pagination")
 	}
-	if o.Level != "" && !validLevel(o.Level) {
+	if o.Level != "" && normalizeLevel(o.Level) == "" {
 		return errors.New("invalid log level")
 	}
 	if len(o.Keyword) > maxMessageBytes {

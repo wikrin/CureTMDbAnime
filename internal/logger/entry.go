@@ -24,10 +24,19 @@ var (
 )
 
 func sanitize(message string) string {
-	message = jsonCredentials.ReplaceAllString(message, `${1}"[REDACTED]"`)
-	message = bearerCredentials.ReplaceAllString(message, "${1}[REDACTED]")
-	message = credentials.ReplaceAllString(message, "${1}=[REDACTED]")
-	message = urlCredentials.ReplaceAllString(message, "${1}[REDACTED]@")
+	// 仅用正则中必需的标点预筛，大小写和 Unicode 折叠仍交给原正则。
+	if strings.Contains(message, `"`) && jsonCredentials.MatchString(message) {
+		message = jsonCredentials.ReplaceAllString(message, `${1}"[REDACTED]"`)
+	}
+	if strings.ContainsAny(message, ":=") && bearerCredentials.MatchString(message) {
+		message = bearerCredentials.ReplaceAllString(message, "${1}[REDACTED]")
+	}
+	if strings.Contains(message, "=") && credentials.MatchString(message) {
+		message = credentials.ReplaceAllString(message, "${1}=[REDACTED]")
+	}
+	if strings.Contains(message, "@") && urlCredentials.MatchString(message) {
+		message = urlCredentials.ReplaceAllString(message, "${1}[REDACTED]@")
+	}
 	message = strings.ToValidUTF8(message, "\uFFFD")
 	if len(message) > maxMessageBytes {
 		message = message[:maxMessageBytes]
@@ -38,12 +47,25 @@ func sanitize(message string) string {
 	return message
 }
 
-func validLevel(level string) bool {
-	switch strings.ToLower(level) {
+// normalizeLevel 返回小写级别或空串。日志文件的标准大写格式无需分配新字符串。
+func normalizeLevel(level string) string {
+	switch level {
+	case "DEBUG":
+		return "debug"
+	case "INFO":
+		return "info"
+	case "WARN":
+		return "warn"
+	case "ERROR":
+		return "error"
+	case "FATAL":
+		return "fatal"
+	}
+	switch lower := strings.ToLower(level); lower {
 	case "debug", "info", "warn", "error", "fatal":
-		return true
+		return lower
 	default:
-		return false
+		return ""
 	}
 }
 

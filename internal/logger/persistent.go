@@ -7,7 +7,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -170,7 +169,8 @@ func (s *Store) currentFileLocked() *logFile {
 }
 
 func (s *Store) Append(level, message string) (Entry, error) {
-	if !validLevel(level) {
+	level = normalizeLevel(level)
+	if level == "" {
 		return Entry{}, errors.New("invalid log level")
 	}
 	message = sanitize(message)
@@ -182,7 +182,7 @@ func (s *Store) Append(level, message string) (Entry, error) {
 	if s.sequence == math.MaxUint64 {
 		return Entry{}, errors.New("log IDs exhausted")
 	}
-	entry := Entry{ID: s.sequence + 1, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Level: strings.ToLower(level), Message: message}
+	entry := Entry{ID: s.sequence + 1, Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Level: level, Message: message}
 	if s.writeErr == nil {
 		s.writeErr = s.appendLocked(entry)
 	}

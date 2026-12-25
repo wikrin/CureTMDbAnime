@@ -169,7 +169,7 @@ type reverseReader struct {
 func (r *reverseReader) reset(file io.ReaderAt, end int64) {
 	r.file, r.position = file, end
 	if r.buffer == nil {
-		r.buffer = make([]byte, 0, 2*maxLineBytes)
+		r.buffer = make([]byte, 0, 2*readBufferBytes)
 	}
 	r.buffer = r.buffer[:0]
 }
@@ -202,10 +202,15 @@ func (r *reverseReader) next(ctx context.Context) ([]byte, error) {
 		} else if r.position == 0 {
 			return nil, io.EOF
 		}
-		count := int(min(r.position, int64(maxLineBytes)))
-		oldLength := len(r.buffer)
-		r.buffer = r.buffer[:oldLength+count]
-		copy(r.buffer[count:], r.buffer[:oldLength])
+		count := int(min(r.position, int64(readBufferBytes)))
+		tail := r.buffer
+		size := len(tail) + count
+		if size > cap(r.buffer) {
+			// 长行可能占满 maxLineBytes，还需向前读取一块定位上一行的换行符。
+			r.buffer = make([]byte, 0, maxLineBytes+readBufferBytes)
+		}
+		r.buffer = r.buffer[:size]
+		copy(r.buffer[count:], tail)
 		n, err := r.file.ReadAt(r.buffer[:count], r.position-int64(count))
 		if errors.Is(err, io.EOF) {
 			return nil, io.ErrUnexpectedEOF
