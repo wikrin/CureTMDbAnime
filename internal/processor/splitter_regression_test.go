@@ -273,6 +273,36 @@ func TestGetLogicSeriesReferenceFailureNotNegativeCached(t *testing.T) {
 	require.EqualValues(t, 2, calls.Load())
 }
 
+func TestGetLogicSeriesKeepsSnapshotOnInvalidOfflineRules(t *testing.T) {
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(rawTestSeason(1, 10))
+	})
+	configureSplitterReference(t, ss, `{"7":{"seasons":[{"season_number":1,"episode_count":8}]}}`)
+	good, err := ss.GetLogicSeries(t.Context(), 7, originalTestShow(), nil)
+	require.Nil(t, err)
+	require.NotNil(t, good)
+
+	// 模拟规则和分季缓存过期后重新读取损坏的本地文件。
+	ss.GetLogicCache().Delete("logic_series_7")
+	path := filepath.Join(config.AppSettings.DataDir, "curetmdb.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"7":{"seasons":false}}`), 0600))
+	ss.cureTMDb = references.NewCureTMDb()
+	logic, err := ss.GetLogicSeries(t.Context(), 7, originalTestShow(), nil)
+	require.NotNil(t, err)
+	require.Same(t, good, logic)
+	require.Same(t, good, ss.MappingSnapshot(7))
+	_, found := ss.CachedLogicSeries(7)
+	require.False(t, found)
+
+	// 合法空规则允许在下次请求时重新确认无需修正。
+	require.NoError(t, os.WriteFile(path, []byte(`{}`), 0600))
+	logic, err = ss.GetLogicSeries(t.Context(), 7, originalTestShow(), nil)
+	require.Nil(t, err)
+	require.Nil(t, logic)
+	_, found = ss.CachedLogicSeries(7)
+	require.True(t, found)
+}
+
 func TestGetLogicSeriesRejectsPartialBuildAndRetainsGoodSnapshot(t *testing.T) {
 	var fail atomic.Bool
 	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {

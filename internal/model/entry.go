@@ -152,9 +152,27 @@ func (t *SeriesEntry) Decode(data map[string]any) error {
 		return err
 	}
 	// 为 IncludeEntry 应用默认值
-	for _, season := range t.Seasons {
-		for _, item := range season.Include {
+	for i, season := range t.Seasons {
+		if season == nil {
+			return fmt.Errorf("seasons[%d] 为空", i)
+		}
+		for j, item := range season.Include {
+			if item == nil {
+				return fmt.Errorf("seasons[%d].include[%d] 为空", i, j)
+			}
 			item.ApplyDefaults()
+			switch item.Type {
+			case "tv":
+				if item.SeasonNumber == nil {
+					return fmt.Errorf("seasons[%d].include[%d] 缺少 season_number", i, j)
+				}
+			case "movie":
+				if item.TMDBID == nil {
+					return fmt.Errorf("seasons[%d].include[%d] 缺少 tmdbid", i, j)
+				}
+			default:
+				return fmt.Errorf("seasons[%d].include[%d] 不支持类型 %q", i, j, item.Type)
+			}
 		}
 	}
 	return nil

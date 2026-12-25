@@ -2,17 +2,22 @@ package references
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/patrickmn/go-cache"
+	"golang.org/x/sync/singleflight"
 
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/logger"
+	"curetmdbanime/internal/model"
 	"curetmdbanime/internal/net"
 )
 
@@ -22,12 +27,12 @@ const (
 	cureTMDbCacheTTL = 2 * time.Hour
 )
 
-// 结构体
 type CureTMDb struct {
 	sourceURL     string
 	localFilePath string
 	apiClient     *net.APIClient
 	cache         *cache.Cache
+	loads         singleflight.Group
 }
 
 // 创建一个新的 CureTMDb 实例
@@ -37,7 +42,7 @@ func NewCureTMDb() *CureTMDb {
 	localPath := filepath.Join(config.AppSettings.DataDir, "curetmdb.json")
 	var sourceURL string
 	// 检查配置的源 URL
-	if len(source) > 0 && (source[0:4] == "http" || source[0:5] == "https") {
+	if strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://") {
 		sourceURL = source
 	}
 
@@ -63,136 +68,198 @@ func (c *CureTMDb) GetSeasonInfo(ctx context.Context, tmdbID int) (map[string]an
 	if err != nil {
 		return nil, fmt.Errorf("GetSeasonInfo: 加载 CureTMDb 数据失败: %w", err)
 	}
-	// 尝试将 TMDB ID 对应的键值转换为 map[string]any 类型
-	if tmdbIDStr, ok := data[fmt.Sprintf("%d", tmdbID)].(map[string]any); ok {
-		return tmdbIDStr, nil
-	}
-	// 如果未找到对应的季度信息，返回空 map
-	return map[string]any{}, nil
-}
-
-// 加载 CureTMDb 数据，优先从本地文件，然后从缓存
-// 如果都没有，则从 URL 下载并保存到本地
-func (c *CureTMDb) loadData(ctx context.Context) (map[string]any, error) {
-	// 尝试从缓存中获取 CureTMDb 数据
-	if cachedData, found := c.cache.Get(cureTMDbCacheKey); found {
-		if data, ok := cachedData.(map[string]any); ok {
-			logger.Debug("CureTMDb 数据从缓存加载成功")
-			return data, nil
-		}
-	}
-
-	// 尝试从本地文件加载数据
-	if c.localFilePath != "" {
-		logger.Info("正在从本地文件加载 CureTMDb 数据: %s", c.localFilePath)
-		fileData, err := os.ReadFile(c.localFilePath)
-		if err == nil {
-			var data map[string]any
-			if err := json.Unmarshal(fileData, &data); err != nil {
-				logger.Error("本地文件 %s JSON 解码失败: %v", c.localFilePath, err)
-				// 继续尝试从 URL 获取
-			} else {
-				// 将本地文件数据存入缓存
-				c.cache.Set(cureTMDbCacheKey, data, cache.DefaultExpiration)
-				logger.Info("CureTMDb 数据从本地文件加载并存入缓存成功")
-				return data, nil
-			}
-		} else {
-			logger.Warn("从本地文件 %s 读取 CureTMDb 数据失败: %v", c.localFilePath, err)
-			// 文件不存在或读取失败，继续尝试从 URL 获取
-		}
-	}
-
-	// 如果源 URL 为空，表示未配置数据源且本地文件不可用，返回空 map
-	if c.sourceURL == "" {
-		logger.Warn("未配置 CureTMDb 数据源 URL 或本地文件路径，且缓存中无数据，返回空数据。")
+	value, found := data[strconv.Itoa(tmdbID)]
+	if !found {
 		return map[string]any{}, nil
 	}
-
-	// 从指定 URL 加载 CureTMDb 数据
-	logger.Info("正在从 CureTMDb 数据源 URL 加载数据: %s", c.sourceURL)
-
-	// 使用通用的 APIClient 发送 GET 请求
-	respBody, err := c.apiClient.DoRequest(ctx, http.MethodGet, c.sourceURL, "", nil, nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("加载 CureTMDb 数据失败: %w", err)
+	entry, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("CureTMDb 规则 %d 不是对象", tmdbID)
 	}
+	return entry, nil
+}
 
-	var data map[string]any
-	if err := json.Unmarshal(respBody, &data); err != nil {
-		return nil, fmt.Errorf("CureTMDb 响应体 JSON 解码失败: %w", err)
+// 同一份规则由所有剧集共享。调用方取消时仅停止自己的等待。
+func (c *CureTMDb) loadData(ctx context.Context) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
+	if data, ok := c.cache.Get(cureTMDbCacheKey); ok {
+		return data.(map[string]any), nil
+	}
+	loaded := c.loads.DoChan("load", c.loadRules)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case result := <-loaded:
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		return result.Val.(map[string]any), nil
+	}
+}
 
-	// 将获取到的数据存入缓存
-	c.cache.Set(cureTMDbCacheKey, data, cache.DefaultExpiration)
-	logger.Info("CureTMDb 数据从 URL 加载成功并存入缓存")
-
-	// 如果 localFilePath 已配置，则将数据保存到本地文件
+func (c *CureTMDb) loadRules() (any, error) {
+	if data, ok := c.cache.Get(cureTMDbCacheKey); ok {
+		return data, nil
+	}
 	if c.localFilePath != "" {
-		err = os.MkdirAll(filepath.Dir(c.localFilePath), 0755)
-		if err != nil {
-			logger.Error("创建 CureTMDb 本地数据目录失败: %v", err)
-			// 不返回错误，继续使用已下载的数据
-		} else {
-			err = os.WriteFile(c.localFilePath, respBody, 0644)
-			if err != nil {
-				logger.Error("保存 CureTMDb 数据到本地文件 %s 失败: %v", c.localFilePath, err)
-				// 不返回错误，继续使用已下载的数据
-			} else {
-				logger.Info("CureTMDb 数据已成功下载并保存到本地文件: %s", c.localFilePath)
+		data, err := readRules(c.localFilePath)
+		if err == nil {
+			// 读取文件期间定时刷新可能已发布更新的规则。
+			if c.cache.Add(cureTMDbCacheKey, data, cache.DefaultExpiration) != nil {
+				if current, ok := c.cache.Get(cureTMDbCacheKey); ok {
+					return current, nil
+				}
 			}
+			return data, nil
+		}
+		if !os.IsNotExist(err) {
+			// 离线读取失败时无法确认无需修正，保留已有分季快照供重试。
+			if c.sourceURL == "" {
+				return nil, fmt.Errorf("读取本地 CureTMDb 规则失败: %w", err)
+			}
+			logger.Warn("读取本地 CureTMDb 规则失败: %v", err)
 		}
 	}
+	if c.sourceURL == "" {
+		return map[string]any{}, nil
+	}
+	return c.download(false)
+}
 
+func readRules(path string) (map[string]any, error) {
+	body, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return decodeRules(body, false)
+}
+
+func validateRule(value any) error {
+	fields, ok := value.(map[string]any)
+	if !ok {
+		return fmt.Errorf("规则不是对象")
+	}
+	var entry model.SeriesEntry
+	return entry.Decode(fields)
+}
+
+func decodeRules(body []byte, requireAll bool) (map[string]any, error) {
+	var data map[string]any
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, fmt.Errorf("解码 CureTMDb 规则失败: %w", err)
+	}
+	if data != nil && len(data) == 0 {
+		return data, nil
+	}
+	// 新下载的规则必须全部有效才能替换快照。已有文件只需确认存在可用规则，
+	// 分季时再按剧解析，单条错误只影响对应的剧集。
+	hasRules := false
+	for key, value := range data {
+		if _, err := strconv.Atoi(key); err != nil {
+			continue
+		}
+		if err := validateRule(value); err != nil {
+			if requireAll {
+				return nil, fmt.Errorf("解码 CureTMDb 规则 %s 失败: %w", key, err)
+			}
+			continue
+		}
+		hasRules = true
+		if !requireAll {
+			break
+		}
+	}
+	if !hasRules {
+		return nil, fmt.Errorf("CureTMDb 响应缺少有效规则")
+	}
 	return data, nil
 }
 
-// 启动一个 goroutine，定期从 sourceURL 下载数据并更新本地文件
+// 下载独立于首个请求，使用共享 HTTP 客户端的超时。定时刷新跳过缓存检查。
+func (c *CureTMDb) download(force bool) (any, error) {
+	data, err, _ := c.loads.Do("download", func() (any, error) {
+		if !force {
+			if current, ok := c.cache.Get(cureTMDbCacheKey); ok {
+				return current, nil
+			}
+		}
+		body, err := c.apiClient.DoRequest(context.Background(), http.MethodGet, c.sourceURL, "", nil, nil, nil)
+		if err != nil {
+			return nil, fmt.Errorf("下载 CureTMDb 规则失败: %w", err)
+		}
+		rules, err := decodeRules(body, true)
+		if err != nil {
+			return nil, err
+		}
+		c.cache.SetDefault(cureTMDbCacheKey, rules)
+		if c.localFilePath != "" {
+			if err := writeRules(c.localFilePath, body); err != nil {
+				// 写入失败时仍可用最新规则，直到下次成功刷新。
+				c.cache.Set(cureTMDbCacheKey, rules, cache.NoExpiration)
+				logger.Warn("保存 CureTMDb 规则失败，继续使用内存缓存: %v", err)
+			}
+		}
+		return rules, nil
+	})
+	return data, err
+}
+
+func writeRules(path string, body []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	// 首次下载沿用 0644 和进程 umask，替换已有文件时保留原权限。
+	mode := os.FileMode(0644)
+	info, err := os.Stat(path)
+	if err == nil {
+		mode = info.Mode().Perm()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	temp := filepath.Join(dir, ".curetmdb-"+rand.Text())
+	f, err := os.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp)
+	_, err = f.Write(body)
+	if err == nil && info != nil {
+		err = f.Chmod(mode)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(temp, path)
+}
+
 func (c *CureTMDb) startPeriodicUpdate() {
-	// 如果本地文件不存在，立即执行一次更新
 	if _, err := os.Stat(c.localFilePath); os.IsNotExist(err) {
-		logger.Info("本地文件 %s 不存在，立即执行一次更新。", c.localFilePath)
-		c.updateLocalDataFromURL()
+		if _, err := c.loadData(context.Background()); err != nil {
+			logger.Error("首次加载 CureTMDb 规则失败: %v", err)
+		}
 	} else if err != nil {
 		logger.Error("检查本地文件 %s 状态失败: %v", c.localFilePath, err)
-	} else {
-		logger.Info("本地文件 %s 已存在，跳过立即更新。", c.localFilePath)
 	}
 
-	// 设置一个定时器，每隔 cureTMDbCacheTTL 执行一次更新
 	ticker := time.NewTicker(cureTMDbCacheTTL)
 	defer ticker.Stop()
-
 	for range ticker.C {
 		c.updateLocalDataFromURL()
 	}
 }
 
-// 从 sourceURL 下载数据并保存到本地文件
 func (c *CureTMDb) updateLocalDataFromURL() {
-	if c.sourceURL == "" || c.localFilePath == "" {
-		logger.Warn("未配置 CureTMDb 数据源 URL 或本地文件路径，跳过定期更新。")
+	if c.sourceURL == "" {
 		return
 	}
-
-	logger.Info("正在从 CureTMDb 数据源 URL 下载最新数据: %s", c.sourceURL)
-	respBody, err := c.apiClient.DoRequest(context.Background(), http.MethodGet, c.sourceURL, "", nil, nil, nil)
-	if err != nil {
-		logger.Error("从 CureTMDb 数据源下载数据失败: %v", err)
-		return
+	if _, err := c.download(true); err != nil {
+		logger.Error("刷新 CureTMDb 规则失败: %v", err)
 	}
-
-	// 确保本地文件所在的目录存在
-	err = os.MkdirAll(filepath.Dir(c.localFilePath), 0755)
-	if err != nil {
-		logger.Error("创建 CureTMDb 本地数据目录失败: %v", err)
-		return
-	}
-
-	err = os.WriteFile(c.localFilePath, respBody, 0644)
-	if err != nil {
-		logger.Error("保存 CureTMDb 数据到本地文件 %s 失败: %v", c.localFilePath, err)
-		return
-	}
-	logger.Info("CureTMDb 数据已成功下载并保存到本地文件: %s", c.localFilePath)
 }
