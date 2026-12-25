@@ -116,6 +116,67 @@ func TestTVDBClientGetSeriesEpisodesPaginatesAndDeduplicates(t *testing.T) {
 	}
 }
 
+func TestTVDBNestedPaginationWithMalformedRows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			fmt.Fprint(w, `{"data":{"token":"test-token"}}`)
+			return
+		}
+		switch r.URL.Query().Get("page") {
+		case "0":
+			fmt.Fprint(w, `{"data":{"episodes":[null,7,{"seasonNumber":"1","number":100},
+				{"seasonNumber":1,"number":1,"id":"missing","aired":"2025-01-01"},
+				{"seasonNumber":1,"number":2,"id":11}],"links":{"next":1,"Next":null}}}`)
+		case "1":
+			fmt.Fprint(w, `{"links":null,"data":{"links":{"next":2},"episodes":[
+				{"seasonNumber":1,"number":1,"aired":"2025-02-01"},
+				{"seasonNumber":1,"number":50,"id":11},
+				{"seasonNumber":1,"number":5}]}}`)
+		default:
+			t.Errorf("unexpected page: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	entry, err := configureTVDBTestClient(t, server).GetSeriesEpisodes(t.Context(), 456)
+	if err != nil || entry == nil || len(entry.Seasons) != 1 {
+		t.Fatalf("series = %+v, error = %v", entry, err)
+	}
+	if season := entry.Seasons[0]; season.FirstAirDate != "2025-01-01" || season.EpisodeCount != 5 {
+		t.Fatalf("expected first valid episode and max nonduplicate number, got %+v", season)
+	}
+}
+
+func TestTVDBPaginationUsesExactFieldNames(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/login" {
+			fmt.Fprint(w, `{"data":{"token":"test-token"}}`)
+			return
+		}
+		switch r.URL.Query().Get("page") {
+		case "0":
+			fmt.Fprint(w, `{"data":{"episodes":[{"seasonNumber":1,"number":1,"Number":99,"aired":"2025-01-01"}],
+				"Episodes":[]},"links":{"next":1},"Links":null}`)
+		case "1":
+			fmt.Fprint(w, `{"data":{"episodes":[7,{"seasonNumber":1,"number":3,"Number":99}],
+				"links":{"next":2},"Links":null}}`)
+		case "2":
+			fmt.Fprint(w, `{"data":{"episodes":[{"seasonNumber":1,"number":5,"Number":99}]},"Data":null}`)
+		default:
+			t.Errorf("unexpected page: %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	entry, err := configureTVDBTestClient(t, server).GetSeriesEpisodes(t.Context(), 456)
+	if err != nil || entry == nil || len(entry.Seasons) != 1 {
+		t.Fatalf("series = %+v, error = %v", entry, err)
+	}
+	if season := entry.Seasons[0]; season.FirstAirDate != "2025-01-01" || season.EpisodeCount != 5 {
+		t.Fatalf("expected first episode and all three pages, got %+v", season)
+	}
+}
+
 func TestTVDBSupplementBudgetLoginPaginationAndCache(t *testing.T) {
 	var logins, pages atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -311,6 +372,9 @@ func TestTVDBClientRejectsMalformedPaginationResponse(t *testing.T) {
 	}{
 		{name: "missing data", body: `{"links":{"next":null}}`},
 		{name: "missing episodes", body: `{"data":{},"links":{"next":null}}`},
+		{name: "null episodes", body: `{"data":{"episodes":null}}`},
+		{name: "invalid episodes", body: `{"data":{"episodes":{}}}`},
+		{name: "invalid nested links", body: `{"data":{"episodes":[],"links":[]}}`},
 		{name: "external next", body: `{"data":{"episodes":[]},"links":{"next":"https://external.invalid/series/456/episodes/official/eng?page=1"}}`},
 	}
 	for _, tt := range tests {
