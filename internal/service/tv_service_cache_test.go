@@ -173,3 +173,40 @@ func TestVirtualSeasonStopsRemainingSourcesOnFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestVirtualSeasonDecodesOnlyMappedEpisodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/3/tv/7/season/0":
+			// 未映射的集包含无法转换为 Episode 的字段。
+			fmt.Fprint(w, `{"episodes":[{"episode_number":1,"runtime":{}},
+				{"id":42,"episode_number":9,"guest_stars":[{"name":"guest"}]}]}`)
+		case "/3/movie/19":
+			fmt.Fprint(w, `{"id":19,"title":"movie","release_date":"2020-01-01"}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	old := config.AppSettings.TmdbAPIURL
+	defer func() { config.AppSettings.TmdbAPIURL = old }()
+	config.AppSettings.TmdbAPIURL = server.URL
+	svc := TVService{upstream: processor.NewUpstreamTMDB()}
+	zero, nine, movie := 0, 9, 19
+	logic := &model.LogicSeries{Seasons: []*model.LogicSeason{{SeasonNumber: 3, EpisodesMap: map[int]*model.EpisodeMap{
+		1: {Type: "movie", TMDBID: &movie},
+		2: {Type: "tv", SeasonNumber: &zero, EpisodeNumber: &nine},
+		3: {Type: "tv", SeasonNumber: &zero, EpisodeNumber: &nine},
+	}}}}
+	season, err := svc.fetchAndMergeLogicSeasonEpisodes(t.Context(), 7, 3, nil, logic)
+	require.NoError(t, err)
+	require.Len(t, season.Episodes, 3)
+	require.Equal(t, "movie", *season.Episodes[0].Name)
+	require.Equal(t, "2020-01-01", *season.Episodes[0].AirDate)
+	for i, episode := range season.Episodes[1:] {
+		require.Equal(t, 42, episode.ID)
+		require.Equal(t, i+2, episode.EpisodeNumber)
+		require.Equal(t, 3, episode.SeasonNumber)
+		require.Equal(t, []any{map[string]any{"name": "guest"}}, episode.Other["guest_stars"])
+	}
+}

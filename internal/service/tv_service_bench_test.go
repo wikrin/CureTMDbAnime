@@ -44,9 +44,8 @@ func BenchmarkVirtualSeason(b *testing.B) {
 			}
 			logic := &model.LogicSeries{Seasons: []*model.LogicSeason{{SeasonNumber: 3, EpisodesMap: mappings}}}
 			params := url.Values{"language": {"zh-CN"}}
-			b.ReportAllocs()
-			for b.Loop() {
-				season, err := svc.fetchAndMergeLogicSeasonEpisodes(b.Context(), 1, 3, params, logic)
+			fetch := func(b *testing.B, id int) {
+				season, err := svc.fetchAndMergeLogicSeasonEpisodes(b.Context(), id, 3, params, logic)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -54,6 +53,21 @@ func BenchmarkVirtualSeason(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
+			b.Run("cold", func(b *testing.B) {
+				b.ReportAllocs()
+				id := 1
+				for b.Loop() {
+					id++
+					fetch(b, id)
+				}
+			})
+			b.Run("warm", func(b *testing.B) {
+				fetch(b, 1)
+				b.ReportAllocs()
+				for b.Loop() {
+					fetch(b, 1)
+				}
+			})
 		})
 	}
 }

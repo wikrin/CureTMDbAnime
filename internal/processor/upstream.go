@@ -32,11 +32,18 @@ type UpstreamTMDB struct {
 }
 
 type detailRequest struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	result  []byte
-	err     *model.ServiceError
+	done         chan struct{}
+	cancel       context.CancelFunc
+	waiters      int
+	mappedSeason *int
+	result       *detailResponse
+	err          *model.ServiceError
+}
+
+type detailResponse struct {
+	body      []byte
+	season    *seasonResponse
+	fromCache bool
 }
 
 // 创建一个 TMDB 上游客户端实例
@@ -91,12 +98,19 @@ func (u *UpstreamTMDB) fetch(ctx context.Context, fullURL string) ([]byte, *mode
 	return bodyBytes, nil
 }
 
-// 仅共享原始响应，避免剧集重映射或电影字段改名影响并发调用方。
-func (u *UpstreamTMDB) fetchShared(ctx context.Context, fullURL string) ([]byte, *model.ServiceError) {
+// 普通详情只共享下载。虚拟季还共享本轮下载的只读集号索引。
+func (u *UpstreamTMDB) fetchShared(ctx context.Context, fullURL string, mappedSeason *int) (*detailResponse, *model.ServiceError) {
 	if err := ctx.Err(); err != nil {
 		return nil, model.NewServiceError(http.StatusRequestTimeout, "等待上游请求取消", err)
 	}
+	// 查缓存和登记下载共用一把锁，避免重复取源或加入刚取消的请求。
 	u.requestMu.Lock()
+	if mappedSeason != nil {
+		if cached := u.seasons.get(fullURL); cached != nil {
+			u.requestMu.Unlock()
+			return &detailResponse{season: cached, fromCache: true}, nil
+		}
+	}
 	if u.inflight == nil {
 		u.inflight = make(map[string]*detailRequest)
 	}
@@ -108,6 +122,9 @@ func (u *UpstreamTMDB) fetchShared(ctx context.Context, fullURL string) ([]byte,
 		go u.downloadDetail(requestCtx, fullURL, request)
 	}
 	request.waiters++
+	if mappedSeason != nil {
+		request.mappedSeason = mappedSeason
+	}
 	u.requestMu.Unlock()
 
 	select {
@@ -128,12 +145,23 @@ func (u *UpstreamTMDB) fetchShared(ctx context.Context, fullURL string) ([]byte,
 func (u *UpstreamTMDB) downloadDetail(ctx context.Context, key string, request *detailRequest) {
 	defer request.cancel()
 	body, err := u.fetch(ctx, key)
+	response := &detailResponse{body: body}
 	u.requestMu.Lock()
+	if number := request.mappedSeason; err == nil && number != nil && u.inflight[key] == request {
+		// 构建索引期间同一 URL 仍可加入本轮，其他 URL 无需等待。
+		u.requestMu.Unlock()
+		response.season = newSeasonResponse(key, *number, body)
+		index, indexErr := response.season.index()
+		u.requestMu.Lock()
+		if indexErr == nil && len(index) > 0 && u.inflight[key] == request {
+			u.seasons.put(response.season)
+		}
+	}
 	// 旧下载完成时，同一 URL 可能已开始下一轮。只唤醒本轮等待者。
 	if u.inflight[key] == request {
 		delete(u.inflight, key)
 	}
-	request.result, request.err = body, err
+	request.result, request.err = response, err
 	close(request.done)
 	u.requestMu.Unlock()
 }
@@ -155,7 +183,11 @@ func (u *UpstreamTMDB) sharedDetails(ctx context.Context, fullURL string) (map[s
 	if net.HasMetadataBudget(ctx) {
 		return decodeTMDB(u.fetch(ctx, fullURL))
 	}
-	return decodeTMDB(u.fetchShared(ctx, fullURL))
+	response, err := u.fetchShared(ctx, fullURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	return decodeTMDB(response.body, nil)
 }
 
 // 获取指定 TMDB ID 电视剧详情

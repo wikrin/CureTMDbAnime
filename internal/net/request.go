@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	jsoniter "github.com/json-iterator/go"
+
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/logger"
 	"curetmdbanime/internal/model"
@@ -260,6 +262,17 @@ func (c *APIClient) DoRequest(ctx context.Context, method, baseURL, endpoint str
 	}
 
 	return bodyBytes, nil
+}
+
+var exactJSON = jsoniter.Config{CaseSensitive: true}.Froze()
+
+// UnmarshalExactJSON 按完整键名提取上游字段，避免大小写不同的扩展键覆盖目标字段。
+func UnmarshalExactJSON(data []byte, target any) error {
+	// 精简结构会跳过无关字段，仍需校验整个响应后才能缓存。
+	if !json.Valid(data) {
+		return fmt.Errorf("无效的 JSON 响应")
+	}
+	return exactJSON.Unmarshal(data, target)
 }
 
 // 将字节切片解码为指定类型 T
