@@ -21,7 +21,7 @@ func waitGate(t *testing.T, gate *metadataGate, active, waiting int) {
 	defer tick.Stop()
 	for {
 		gate.mu.Lock()
-		ok := gate.active == active && gate.waiting == waiting
+		ok := gate.active == active && len(gate.queue) == waiting
 		gate.mu.Unlock()
 		if ok {
 			return
@@ -103,6 +103,98 @@ func TestMetadataPerSourceConcurrencyAndQueue(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMetadataQueueCapacityDuringHandoff(t *testing.T) {
+	gate := newMetadataGate(1)
+	// 模拟刚释放执行位、已唤醒的队首尚未重新持锁的瞬间。
+	gate.queue = []uint64{0}
+	gate.nextTicket = 1
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	queued := make(chan error, 1)
+	go func() {
+		_, err := gate.acquire(ctx)
+		queued <- err
+	}()
+	waitGate(t, gate, 0, 2)
+	if _, err := gate.acquire(t.Context()); !errors.Is(err, ErrMetadataBusy) {
+		t.Fatalf("queue full: %v", err)
+	}
+	cancel()
+	if err := receive(t, queued); !errors.Is(err, context.Canceled) {
+		t.Fatalf("queued request: %v", err)
+	}
+	waitGate(t, gate, 0, 1)
+}
+
+func TestSeasonBatchesTakeTurnsAtAdmission(t *testing.T) {
+	gate := newMetadataGate(2)
+	hold, err := gate.acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	start, err := gate.acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		show    int
+		release func()
+		err     error
+	}
+	granted := make(chan result, 4)
+	for show := 1; show <= 2; show++ {
+		ctx := WithSeasonBatch(t.Context())
+		for range 2 {
+			go func() {
+				release, err := gate.acquire(ctx)
+				granted <- result{show, release, err}
+			}()
+		}
+		waitGate(t, gate, 2, show)
+	}
+	start()
+	for i, want := range []int{1, 2, 1, 2} {
+		got := receive(t, granted)
+		if got.err != nil || got.show != want {
+			t.Fatalf("turn %d: show=%d err=%v, want show=%d", i, got.show, got.err, want)
+		}
+		waitGate(t, gate, 2, min(2, 3-i))
+		got.release()
+	}
+	waitGate(t, gate, 1, 0)
+}
+
+func TestSeasonBatchCancellationAndCooldown(t *testing.T) {
+	gate := newMetadataGate(1)
+	hold, err := gate.acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold()
+	batch := WithSeasonBatch(t.Context())
+	queued := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := gate.acquire(batch)
+			queued <- err
+		}()
+	}
+	waitGate(t, gate, 1, 1)
+	ctx, cancel := context.WithTimeout(batch, 10*time.Millisecond)
+	defer cancel()
+	if _, err := gate.acquire(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("local wait: %v", err)
+	}
+	gate.observe(&http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"2"}}})
+	for range 2 {
+		if err := receive(t, queued); !errors.Is(err, ErrMetadataBusy) {
+			t.Fatalf("cooldown: %v", err)
+		}
+	}
+	waitGate(t, gate, 1, 0)
 }
 
 func TestMetadataQueueTimeoutAndCancellation(t *testing.T) {

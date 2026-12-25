@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,9 +19,10 @@ import (
 type MetadataSource string
 
 const (
-	MetadataSourceTMDB    MetadataSource = "tmdb"
-	MetadataSourceTVDB    MetadataSource = "tvdb"
-	MetadataSourceBangumi MetadataSource = "bangumi"
+	TMDBMetadataConcurrency                = 4
+	MetadataSourceTMDB      MetadataSource = "tmdb"
+	MetadataSourceTVDB      MetadataSource = "tvdb"
+	MetadataSourceBangumi   MetadataSource = "bangumi"
 )
 
 var (
@@ -47,6 +49,14 @@ func HasMetadataBudget(ctx context.Context) bool {
 	return enabled
 }
 
+type seasonBatchKey struct{}
+
+// WithSeasonBatch 让同一部剧的原始季抓取共用一个排队位置。
+// 每次获得执行位就允许下一季排队，已获准的 HTTP 请求仍可并发。
+func WithSeasonBatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, seasonBatchKey{}, make(chan struct{}, 1))
+}
+
 type supplementBudgetKey struct{}
 
 // WithSupplementBudget 限制可选补充查询的总耗时和跨来源的 HTTP 请求数。
@@ -65,17 +75,19 @@ func SupplementExhausted(ctx context.Context) bool {
 }
 
 var metadataSources = map[MetadataSource]*metadataGate{
-	MetadataSourceTMDB:    newMetadataGate(4),
+	MetadataSourceTMDB:    newMetadataGate(TMDBMetadataConcurrency),
 	MetadataSourceTVDB:    newMetadataGate(2),
 	MetadataSourceBangumi: newMetadataGate(2),
 }
 
 type metadataGate struct {
-	mu                     sync.Mutex
-	limit, active, waiting int
-	changed                chan struct{}
-	cooldown               time.Time
-	maxWait                time.Duration
+	mu            sync.Mutex
+	limit, active int
+	queue         []uint64
+	nextTicket    uint64
+	changed       chan struct{}
+	cooldown      time.Time
+	maxWait       time.Duration
 }
 
 func newMetadataGate(limit int) *metadataGate {
@@ -89,50 +101,75 @@ func metadataContextError(err error) error {
 	return err
 }
 
+func (g *metadataGate) checkAdmission(ctx context.Context, waitUntil time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return metadataContextError(err)
+	}
+	now := time.Now()
+	if !now.Before(waitUntil) {
+		return ErrMetadataTimeout
+	}
+	if now.Before(g.cooldown) {
+		return fmt.Errorf("%w: 冷却期内", ErrMetadataBusy)
+	}
+	return nil
+}
+
 func (g *metadataGate) acquire(ctx context.Context) (func(), error) {
+	// 剧内等待与来源队列共用同一截止时间。
+	waitUntil := time.Now().Add(g.maxWait)
+	var timeout <-chan time.Time
+	if batch, ok := ctx.Value(seasonBatchKey{}).(chan struct{}); ok {
+		timeout = time.After(g.maxWait)
+		select {
+		case batch <- struct{}{}:
+			defer func() { <-batch }()
+		case <-ctx.Done():
+			return nil, metadataContextError(ctx.Err())
+		case <-timeout:
+			return nil, ErrMetadataTimeout
+		}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return nil, metadataContextError(err)
+	if err := g.checkAdmission(ctx, waitUntil); err != nil {
+		return nil, err
 	}
-	if time.Now().Before(g.cooldown) {
-		return nil, fmt.Errorf("%w: 冷却期内", ErrMetadataBusy)
-	}
-	if g.active < g.limit {
+	if g.active < g.limit && len(g.queue) == 0 {
 		g.active++
 		return g.release, nil
 	}
-	if g.waiting >= g.limit {
+	// 执行位释放后，队首可能尚未重新持锁。按执行和等待的总容量判断，避免误拒新请求。
+	if g.active+len(g.queue) >= 2*g.limit {
 		return nil, fmt.Errorf("%w: 等待队列已满", ErrMetadataBusy)
 	}
-	g.waiting++
-	defer func() { g.waiting-- }()
-	waitUntil := time.Now().Add(g.maxWait)
-	timer := time.NewTimer(g.maxWait)
-	defer timer.Stop()
+	// FIFO 保证已排队的其他剧集先于同一剧集的下一季获得空位。
+	ticket := g.nextTicket
+	g.nextTicket++
+	g.queue = append(g.queue, ticket)
+	defer func() {
+		i := slices.Index(g.queue, ticket)
+		g.queue = slices.Delete(g.queue, i, i+1)
+		if i == 0 && g.active < g.limit {
+			g.notify()
+		}
+	}()
+	if timeout == nil {
+		timeout = time.After(time.Until(waitUntil))
+	}
 	for {
 		changed := g.changed
 		g.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			g.mu.Lock()
-			return nil, metadataContextError(ctx.Err())
-		case <-timer.C:
-			g.mu.Lock()
-			return nil, ErrMetadataTimeout
+		case <-timeout:
 		case <-changed:
-			g.mu.Lock()
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, metadataContextError(err)
+		g.mu.Lock()
+		if err := g.checkAdmission(ctx, waitUntil); err != nil {
+			return nil, err
 		}
-		if !time.Now().Before(waitUntil) {
-			return nil, ErrMetadataTimeout
-		}
-		if time.Now().Before(g.cooldown) {
-			return nil, fmt.Errorf("%w: 冷却期内", ErrMetadataBusy)
-		}
-		if g.active < g.limit {
+		if g.active < g.limit && g.queue[0] == ticket {
 			g.active++
 			return g.release, nil
 		}
@@ -140,6 +177,9 @@ func (g *metadataGate) acquire(ctx context.Context) (func(), error) {
 }
 
 func (g *metadataGate) notify() {
+	if len(g.queue) == 0 {
+		return
+	}
 	close(g.changed)
 	g.changed = make(chan struct{})
 }

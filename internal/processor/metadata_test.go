@@ -3,6 +3,7 @@ package processor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -10,16 +11,87 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/patrickmn/go-cache"
+	"github.com/stretchr/testify/require"
 
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/net"
 	"curetmdbanime/internal/references"
 )
+
+func TestSeasonWorkersRespectMetadataGate(t *testing.T) {
+	var calls, active atomic.Int32
+	var peak int32
+	var mu sync.Mutex
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		n := active.Add(1)
+		defer active.Add(-1)
+		mu.Lock()
+		peak = max(peak, n)
+		mu.Unlock()
+		time.Sleep(15 * time.Millisecond)
+		fmt.Fprintf(w, `{"season_number":%s,"episodes":[]}`, filepath.Base(r.URL.Path))
+	})
+	ss.upstreamTMDB = NewUpstreamTMDB()
+	ctx := net.WithMetadataBudget(t.Context())
+	var wg sync.WaitGroup
+	for id := 1; id <= 4; id++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seasons, err := ss.fetchRawSeasonsConcurrently(ctx, id, 12, nil)
+			if err != nil || len(seasons) != 12 {
+				t.Errorf("show %d: %d seasons, %v", id, len(seasons), err)
+			}
+			for i, season := range seasons {
+				if season["season_number"] != float64(i+1) {
+					t.Errorf("unexpected season at index %d: %v", i, season)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	require.EqualValues(t, 48, calls.Load())
+	mu.Lock()
+	defer mu.Unlock()
+	require.LessOrEqual(t, int(peak), net.TMDBMetadataConcurrency)
+}
+
+func TestSeasonWorkersCancelBatchOnFailure(t *testing.T) {
+	var calls atomic.Int32
+	entered := make(chan struct{}, 3)
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path == "/3/tv/1/season/1" {
+			for range 3 {
+				select {
+				case <-entered:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			fmt.Fprint(w, `{"status_message":"failed source"}`)
+			return
+		}
+		entered <- struct{}{}
+		<-r.Context().Done()
+	})
+	ss.upstreamTMDB = NewUpstreamTMDB()
+	ctx, cancel := context.WithTimeout(net.WithMetadataBudget(t.Context()), 2*time.Second)
+	defer cancel()
+	seasons, err := ss.fetchRawSeasonsConcurrently(ctx, 1, 12, nil)
+	require.Nil(t, seasons)
+	require.ErrorContains(t, err, "failed source")
+	require.NoError(t, ctx.Err())
+	require.EqualValues(t, 4, calls.Load())
+}
 
 func TestMetadataBuildActiveIntegration(t *testing.T) {
 	saved := config.AppSettings

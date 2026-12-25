@@ -9,9 +9,11 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/patrickmn/go-cache"
+	"golang.org/x/sync/errgroup"
 
 	"curetmdbanime/internal/collection"
 	"curetmdbanime/internal/config"
@@ -560,36 +562,33 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 	return ss.buildLogicSeries(ctx, tmdbID, tvShow, seriesEntry, params)
 }
 
-// 并发从 TMDb 获取指定剧集季详情
+// 单剧最多使用一个来源的并发额度，避免自行填满全局等待队列。
 func (ss *SeasonSplitter) fetchRawSeasonsConcurrently(ctx context.Context, tmdbID int, maxSeason int, params url.Values) ([]map[string]any, error) {
-	var mu sync.Mutex
 	rawSeasons := make([]map[string]any, maxSeason)
-	var failures []error
-	var wg sync.WaitGroup
-	for number := 1; number <= maxSeason; number++ {
-		wg.Add(1)
-		go func(number int) {
-			defer wg.Done()
-			season, err := ss.upstreamTMDB.GetSeasonDetail(ctx, tmdbID, number, params)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				if net.IsMetadataBusy(err) {
-					logger.Debug("分季构建因本地配额繁忙中止: tmdbID=%d, 原始季=%d", tmdbID, number)
-				} else {
-					logger.Warn("分季构建数据不完整，放弃本次映射: tmdbID=%d, 原始季=%d, 原因=%v", tmdbID, number, err)
+	group, workerCtx := errgroup.WithContext(net.WithSeasonBatch(ctx))
+	var next atomic.Int64
+	for range min(maxSeason, net.TMDBMetadataConcurrency) {
+		group.Go(func() error {
+			for workerCtx.Err() == nil {
+				number := int(next.Add(1))
+				if number > maxSeason {
+					return nil
 				}
-				failures = append(failures, fmt.Errorf("season %d: %w", number, err))
-			} else if season == nil || getEpisodesAsMapSlice(season["episodes"]) == nil {
-				logger.Warn("分季构建数据不完整，放弃本次映射: tmdbID=%d, 原始季=%d, 原因=季度详情缺少剧集数据", tmdbID, number)
-				failures = append(failures, fmt.Errorf("season %d: missing episode data", number))
-			} else {
+				season, err := ss.upstreamTMDB.GetSeasonDetail(workerCtx, tmdbID, number, params)
+				if err != nil {
+					return fmt.Errorf("season %d: %w", number, err)
+				}
+				episodes := getEpisodesAsMapSlice(season["episodes"])
+				if episodes == nil {
+					return fmt.Errorf("season %d: missing episode data", number)
+				}
+				season["episodes"] = episodes
 				rawSeasons[number-1] = season
 			}
-		}(number)
+			return workerCtx.Err()
+		})
 	}
-	wg.Wait()
-	if err := errors.Join(failures...); err != nil {
+	if err := group.Wait(); err != nil {
 		return nil, err
 	}
 	return rawSeasons, nil
