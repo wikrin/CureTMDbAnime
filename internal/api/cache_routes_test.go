@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -16,6 +17,16 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTVRequestCancellation(t *testing.T) {
+	ctx, disconnect := context.WithCancel(t.Context())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequestWithContext(ctx, http.MethodGet, "/3/tv/7", nil)
+	serviceCtx, cancel := tvServiceContext(c)
+	defer cancel()
+	disconnect()
+	require.ErrorIs(t, serviceCtx.Err(), context.Canceled)
+}
 
 func TestSupplementedSeasonRoutes(t *testing.T) {
 	var episodes []map[string]any

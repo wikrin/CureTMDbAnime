@@ -41,7 +41,8 @@ func WithMetadataBudget(ctx context.Context) context.Context {
 	return context.WithValue(ctx, metadataBudgetKey{}, true)
 }
 
-func metadataEnabled(ctx context.Context) bool {
+// HasMetadataBudget 区分需要独立配额和超时的构建请求与普通请求。
+func HasMetadataBudget(ctx context.Context) bool {
 	enabled, _ := ctx.Value(metadataBudgetKey{}).(bool)
 	return enabled
 }
@@ -210,7 +211,7 @@ func (t *metadataTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 	}
 	gate := metadataSources[t.source]
-	if gate == nil || budget == nil && !metadataEnabled(ctx) {
+	if gate == nil || budget == nil && !HasMetadataBudget(ctx) {
 		return t.base.RoundTrip(req)
 	}
 	started := time.Now()

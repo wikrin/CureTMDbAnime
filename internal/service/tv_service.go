@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -38,7 +39,9 @@ func (s *TVService) ensureLogicLoaded(ctx context.Context, tmdbID int, params ur
 	if logic, found := s.splitter.CachedLogicSeries(tmdbID); found {
 		return logic, nil
 	}
-	original, err := s.upstream.GetTVDetail(ctx, tmdbID, params)
+	metadataParams := maps.Clone(params)
+	metadataParams.Del("append_to_response")
+	original, err := s.upstream.GetTVDetail(ctx, tmdbID, metadataParams)
 	if err != nil {
 		return nil, err
 	}

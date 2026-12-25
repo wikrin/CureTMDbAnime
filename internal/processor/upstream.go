@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,6 +26,16 @@ var (
 // 负责与 TMDB API 交互
 type UpstreamTMDB struct {
 	httpClient *http.Client
+	requestMu  sync.Mutex
+	inflight   map[string]*detailRequest
+}
+
+type detailRequest struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	result  []byte
+	err     *model.ServiceError
 }
 
 // 创建一个 TMDB 上游客户端实例
@@ -42,13 +53,15 @@ func GetUpstreamTMDBInstance() *UpstreamTMDB {
 	return upstreamTMDBInstance
 }
 
-// 从 TMDB API 获取数据并反序列化为 map
-func (u *UpstreamTMDB) getTMDBData(ctx context.Context, path string, params url.Values) (map[string]any, *model.ServiceError) {
+func tmdbURL(path string, params url.Values) string {
 	fullURL := fmt.Sprintf("%s/3/%s", config.AppSettings.TmdbAPIURL, path)
 	if len(params) > 0 {
 		fullURL += "?" + params.Encode()
 	}
+	return fullURL
+}
 
+func (u *UpstreamTMDB) fetch(ctx context.Context, fullURL string) ([]byte, *model.ServiceError) {
 	resp, err := net.GetResponse(ctx, u.httpClient, fullURL, nil)
 	if err != nil {
 		return nil, model.NewServiceError(http.StatusInternalServerError, "上游请求失败", err)
@@ -62,12 +75,11 @@ func (u *UpstreamTMDB) getTMDBData(ctx context.Context, path string, params url.
 		return nil, model.NewServiceError(http.StatusInternalServerError, "读取响应体错误", err)
 	}
 
-	var result map[string]any
-	if err := json.Unmarshal(bodyBytes, &result); err != nil {
-		return nil, model.NewServiceError(http.StatusInternalServerError, "解析 JSON 响应错误", err)
-	}
-
 	if resp.StatusCode != http.StatusOK {
+		result, decodeErr := decodeTMDB(bodyBytes, nil)
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
 		var se model.ServiceError
 		if err = se.Decode(result); err != nil {
 			return nil, model.NewServiceError(http.StatusInternalServerError, "结构体转换错误", err)
@@ -75,40 +87,109 @@ func (u *UpstreamTMDB) getTMDBData(ctx context.Context, path string, params url.
 		se.Code = resp.StatusCode
 		return nil, &se
 	}
+	return bodyBytes, nil
+}
+
+// 仅共享原始响应，避免剧集重映射或电影字段改名影响并发调用方。
+func (u *UpstreamTMDB) fetchShared(ctx context.Context, fullURL string) ([]byte, *model.ServiceError) {
+	if err := ctx.Err(); err != nil {
+		return nil, model.NewServiceError(http.StatusRequestTimeout, "等待上游请求取消", err)
+	}
+	u.requestMu.Lock()
+	if u.inflight == nil {
+		u.inflight = make(map[string]*detailRequest)
+	}
+	request := u.inflight[fullURL]
+	if request == nil {
+		requestCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logicBuildTimeout)
+		request = &detailRequest{done: make(chan struct{}), cancel: cancel}
+		u.inflight[fullURL] = request
+		go u.downloadDetail(requestCtx, fullURL, request)
+	}
+	request.waiters++
+	u.requestMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		u.requestMu.Lock()
+		request.waiters--
+		if request.waiters == 0 && u.inflight[fullURL] == request {
+			delete(u.inflight, fullURL)
+			request.cancel()
+		}
+		u.requestMu.Unlock()
+		return nil, model.NewServiceError(http.StatusRequestTimeout, "等待上游请求取消", ctx.Err())
+	case <-request.done:
+		return request.result, request.err
+	}
+}
+
+func (u *UpstreamTMDB) downloadDetail(ctx context.Context, key string, request *detailRequest) {
+	defer request.cancel()
+	body, err := u.fetch(ctx, key)
+	u.requestMu.Lock()
+	// 旧下载完成时，同一 URL 可能已开始下一轮。只唤醒本轮等待者。
+	if u.inflight[key] == request {
+		delete(u.inflight, key)
+	}
+	request.result, request.err = body, err
+	close(request.done)
+	u.requestMu.Unlock()
+}
+
+func decodeTMDB(bodyBytes []byte, requestErr *model.ServiceError) (map[string]any, *model.ServiceError) {
+	if requestErr != nil {
+		return nil, requestErr
+	}
+	var result map[string]any
+	if err := json.Unmarshal(bodyBytes, &result); err != nil {
+		return nil, model.NewServiceError(http.StatusInternalServerError, "解析 JSON 响应错误", err)
+	}
 
 	logger.Debug("UpstreamTMDB: %v", result)
 	return result, nil
 }
 
+func (u *UpstreamTMDB) sharedDetails(ctx context.Context, fullURL string) (map[string]any, *model.ServiceError) {
+	if net.HasMetadataBudget(ctx) {
+		return decodeTMDB(u.fetch(ctx, fullURL))
+	}
+	return decodeTMDB(u.fetchShared(ctx, fullURL))
+}
+
 // 获取指定 TMDB ID 电视剧详情
 func (u *UpstreamTMDB) GetTVDetail(ctx context.Context, tmdbID int, params url.Values) (map[string]any, *model.ServiceError) {
-	appendToResponse := params.Get("append_to_response")
+	query := make(url.Values, len(params)+1)
+	maps.Copy(query, params)
+	// TMDB 接收逗号分隔的列表，客户端也可能将多个扩展分开传入。
+	appendToResponse := strings.Join(query["append_to_response"], ",")
 	if appendToResponse == "" {
-		params.Set("append_to_response", "external_ids")
+		appendToResponse = "external_ids"
 	} else if !strings.Contains(","+appendToResponse+",", ",external_ids,") {
-		params.Set("append_to_response", appendToResponse+",external_ids")
+		appendToResponse += ",external_ids"
 	}
+	query.Set("append_to_response", appendToResponse)
 
 	path := fmt.Sprintf("tv/%d", tmdbID)
-	return u.getTMDBData(ctx, path, params)
+	return u.sharedDetails(ctx, tmdbURL(path, query))
 }
 
 // 获取指定 TMDB ID 电视剧的指定季度详情
 func (u *UpstreamTMDB) GetSeasonDetail(ctx context.Context, tmdbID, seasonNumber int, params url.Values) (map[string]any, *model.ServiceError) {
 	path := fmt.Sprintf("tv/%d/season/%d", tmdbID, seasonNumber)
-	return u.getTMDBData(ctx, path, params)
+	return u.sharedDetails(ctx, tmdbURL(path, params))
 }
 
 // 获取指定电视剧特定季度特定剧集详情
 func (u *UpstreamTMDB) GetEpisodeDetail(ctx context.Context, tmdbID int, seasonNumber int, episodeNumber int, params url.Values) (map[string]any, *model.ServiceError) {
 	path := fmt.Sprintf("tv/%d/season/%d/episode/%d", tmdbID, seasonNumber, episodeNumber)
-	return u.getTMDBData(ctx, path, params)
+	return u.sharedDetails(ctx, tmdbURL(path, params))
 }
 
 // 获取指定 TMDB ID 电影详情
 func (u *UpstreamTMDB) GetMovieDetail(ctx context.Context, tmdbID int, params url.Values) (map[string]any, *model.ServiceError) {
 	path := fmt.Sprintf("movie/%d", tmdbID)
-	result, err := u.getTMDBData(ctx, path, params)
+	result, err := u.sharedDetails(ctx, tmdbURL(path, params))
 	if err != nil {
 		return nil, err
 	}

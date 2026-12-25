@@ -187,6 +187,9 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 		buildCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logicBuildTimeout)
 		buildParams := make(url.Values, len(params))
 		for key, values := range params {
+			if key == "append_to_response" {
+				continue
+			}
 			buildParams[key] = slices.Clone(values)
 		}
 		go func() {

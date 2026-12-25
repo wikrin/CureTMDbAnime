@@ -22,7 +22,7 @@ func createTVService() *service.TVService {
 }
 
 func tvServiceContext(ginContext *gin.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ginContext.Request.Context()), tvServiceRequestTimeout)
+	return context.WithTimeout(ginContext.Request.Context(), tvServiceRequestTimeout)
 }
 
 type tvServiceHandler func(*gin.Context, *service.TVService, context.Context)
