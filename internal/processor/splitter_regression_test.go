@@ -77,6 +77,7 @@ func TestBuildLogicSeriesPreservesExplicitIncludes(t *testing.T) {
 		switch r.URL.Path {
 		case "/3/tv/7/season/0":
 			season := rawTestSeason(0, 1)
+			delete(season["episodes"].([]map[string]any)[0], "season_number")
 			season["episodes"].([]map[string]any)[0]["still_path"] = "/special.jpg"
 			_ = json.NewEncoder(w).Encode(season)
 		case "/3/tv/7/season/1":
@@ -350,6 +351,26 @@ func TestGetLogicSeriesRejectsPartialBuildAndRetainsGoodSnapshot(t *testing.T) {
 	require.NotNil(t, err)
 	require.Nil(t, logic, "stale fallback is bounded")
 	require.Nil(t, ss.MappingSnapshot(7), "mapping endpoint must respect the same stale lifetime")
+}
+
+func TestCrossShowSpecialSkipsLocalSeasonZero(t *testing.T) {
+	ss := splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/3/tv/7/season/1" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rawTestSeason(1, 1))
+	})
+	configureSplitterReference(t, ss, `{"7":{"seasons":[{"season_number":1,"episode_count":2,
+		"include":[{"order":1,"tmdbid":99,"season_number":0,"episode_number":1}]}]}}`)
+	logic, err := ss.GetLogicSeries(t.Context(), 7, originalTestShow(), nil)
+	require.Nil(t, err)
+	season := logic.SeasonInfo(1)
+	require.Len(t, season.EpisodesMap, 2)
+	require.Equal(t, 99, *season.EpisodesMap[1].TMDBID)
+	require.Equal(t, 0, season.EpisodesMap[1].SeasonNum())
+	require.Equal(t, 1, season.EpisodesMap[2].SeasonNum())
 }
 
 func TestBuildLogicSeriesRejectsRequiredSpecialFailure(t *testing.T) {

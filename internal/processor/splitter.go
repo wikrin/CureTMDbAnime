@@ -648,15 +648,14 @@ func (ss *SeasonSplitter) loadSeasonBuildInput(ctx context.Context, tmdbID int, 
 	}
 
 	episodeByID := make(map[model.IntPair]map[string]any)
-	if series.HasAnySpecialSeason() {
+	if series.HasAnySpecialSeason(tmdbID) {
 		seasonDetail, err := ss.upstreamTMDB.buildSeason(ctx, tmdbID, 0, params, pending)
 		if err != nil {
 			return seasonBuildInput{}, fmt.Errorf("special season: %w", err)
 		}
 		for _, episode := range seasonDetail["episodes"].([]map[string]any) {
-			if key := originalKey(episode); key.Season >= 0 {
-				episodeByID[key] = episode
-			}
+			key := model.IntPair{Season: 0, Episode: collection.GetInt(episode, "episode_number")}
+			episodeByID[key] = episode
 		}
 	}
 	return seasonBuildInput{pending: pending, seasons: seasons, episodeByID: episodeByID}, nil

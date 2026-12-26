@@ -33,10 +33,7 @@ func (ie *IncludeEntry) ApplyDefaults() {
 }
 
 func (ie *IncludeEntry) IsSpecialSeason() bool {
-	if ie.Type == "tv" && ie.EpisodeNumber != nil && *ie.SeasonNumber == 0 {
-		return true
-	}
-	return false
+	return ie.Type == "tv" && ie.EpisodeNumber != nil && ie.SeasonNumber != nil && *ie.SeasonNumber == 0
 }
 
 // 季的条目信息
@@ -50,14 +47,10 @@ type SeasonEntry struct {
 	Include               []*IncludeEntry `mapstructure:"include,omitempty"` // 包含的剧集范围
 }
 
-// 检查该季条目的 Include 列表中是否包含特殊季（第0季）的条目
-func (se *SeasonEntry) HasSpecialSeason() bool {
-	if se.Include == nil {
-		return false
-	}
-
+// 只为本剧引用的特别篇抓取第 0 季。
+func (se *SeasonEntry) HasSpecialSeason(tmdbID int) bool {
 	for _, include := range se.Include {
-		if include.IsSpecialSeason() {
+		if include.IsSpecialSeason() && (include.TMDBID == nil || *include.TMDBID == tmdbID) {
 			return true
 		}
 	}
@@ -162,14 +155,10 @@ func (t *SeriesEntry) Decode(data map[string]any) error {
 	return nil
 }
 
-// 检查该系列中任意季的 Include 列表是否包含特殊季（第0季）的条目
-func (se *SeriesEntry) HasAnySpecialSeason() bool {
-	if se.Seasons == nil {
-		return false
-	}
-
+// 检查是否有季引用本剧的特别篇。
+func (se *SeriesEntry) HasAnySpecialSeason(tmdbID int) bool {
 	for _, season := range se.Seasons {
-		if season.HasSpecialSeason() {
+		if season.HasSpecialSeason(tmdbID) {
 			return true
 		}
 	}
