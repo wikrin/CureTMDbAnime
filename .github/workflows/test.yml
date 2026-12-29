@@ -1,7 +1,7 @@
 name: Go Test
 
 concurrency:
-  group: staging_environment
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 on:
@@ -122,7 +122,9 @@ jobs:
           SKIP_TEST="${{ steps.determine_skip.outputs.skip_test }}"
           JOB_STATUS="${{ job.status }}" # 获取当前 job 的状态 (success, failure, cancelled, etc.)
 
-          if [[ "$SKIP_TEST" == "true" ]]; then
+          if [[ "$JOB_STATUS" == "cancelled" ]]; then
+            echo "⏹️ Tests cancelled."
+          elif [[ "$SKIP_TEST" == "true" ]]; then
             echo "✅ Tests skipped due to non-code changes."
           elif [[ "$JOB_STATUS" == "success" ]]; then
             echo "✅ Tests passed successfully."
