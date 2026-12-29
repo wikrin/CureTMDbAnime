@@ -31,7 +31,7 @@ jobs:
       event_name: ${{ github.event_name }}
     steps:
       - name: Resolve source revision
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name == 'release' && github.ref || inputs.target_commitish || github.sha }}
 
@@ -58,12 +58,12 @@ jobs:
         arch: [amd64, arm64]
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.set-globals.outputs.source_sha }}
 
       - name: Setup Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version-file: "go.mod"
 
@@ -96,7 +96,7 @@ jobs:
             -o "${BIN_DIR}/${OUTPUT_NAME}" .
 
       - name: Upload Binaries
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.os }}-${{ matrix.arch }}
           path: ./bin
@@ -107,7 +107,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.set-globals.outputs.source_sha }}
 
@@ -157,7 +157,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.set-globals.outputs.source_sha }}
 
