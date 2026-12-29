@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"curetmdbanime/internal/config"
 	"curetmdbanime/internal/model"
 	"curetmdbanime/internal/processor"
+	"curetmdbanime/internal/references"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +29,30 @@ func TestTVRequestCancellation(t *testing.T) {
 	defer cancel()
 	disconnect()
 	require.ErrorIs(t, serviceCtx.Err(), context.Canceled)
+}
+
+func TestIncompleteReferenceResponseIncludesRetryAfter(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprint("mixed=", mixed), func(t *testing.T) {
+			cause := references.ErrIncompleteReference
+			status := http.StatusServiceUnavailable
+			if mixed {
+				cause = errors.Join(cause, errors.New("HTTP 503"))
+				status = http.StatusInternalServerError
+			}
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/3/tv/7/season/1", nil)
+			c.Params = gin.Params{{Key: "tmdb_id", Value: "7"}}
+			handleError(c, model.NewServiceError(status, "参照不可用", cause))
+			require.Equal(t, status, w.Code)
+			wantRetry := "60"
+			if mixed {
+				wantRetry = ""
+			}
+			require.Equal(t, wantRetry, w.Header().Get("Retry-After"))
+		})
+	}
 }
 
 func TestSupplementedSeasonRoutes(t *testing.T) {

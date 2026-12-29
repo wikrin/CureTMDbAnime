@@ -56,8 +56,10 @@ type SeasonSplitter struct {
 	upstreamTMDB  *UpstreamTMDB
 	logicCache    *cache.Cache
 	lastGoodCache *cache.Cache
-	buildMu       sync.Mutex
-	builds        map[int]*logicBuild
+	// 仅缓存资料不足的错误，每次命中仍需检查备用结果是否到期。
+	incompleteCache *cache.Cache
+	buildMu         sync.Mutex
+	builds          map[int]*logicBuild
 }
 
 // 构建由分季器持有，不属于首个调用方。关闭 done 通道后，
@@ -115,6 +117,9 @@ func (ss *SeasonSplitter) initLogicCacheLocked() {
 	}
 	if ss.lastGoodCache == nil {
 		ss.lastGoodCache = cache.New(logicLastGoodTTL, 10*time.Minute)
+	}
+	if ss.incompleteCache == nil {
+		ss.incompleteCache = cache.New(references.IncompleteReferenceRetryInterval, 10*time.Minute)
 	}
 	if ss.builds == nil {
 		ss.builds = make(map[int]*logicBuild)
@@ -178,6 +183,11 @@ func (ss *SeasonSplitter) GetLogicSeries(ctx context.Context, tmdbID int, origin
 			return nil, nil
 		}
 	}
+	if cached, found := ss.incompleteCache.Get(cacheKey); found {
+		logic, err, _ := ss.failedBuildFallbackLocked(cacheKey, cached.(*model.ServiceError))
+		ss.buildMu.Unlock()
+		return logic, err
+	}
 	build, shared := ss.builds[tmdbID]
 	if !shared {
 		build = &logicBuild{done: make(chan struct{})}
@@ -219,7 +229,11 @@ func (ss *SeasonSplitter) runLogicBuild(ctx context.Context, tmdbID int, cacheKe
 	}
 	var logic *model.LogicSeries
 	if err != nil {
-		build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
+		if references.IsIncompleteReference(err) {
+			build.err = model.NewServiceError(http.StatusServiceUnavailable, "参照资料暂不完整，请稍后重试", err)
+		} else {
+			build.err = model.NewServiceError(http.StatusInternalServerError, "构建剧集逻辑失败", err)
+		}
 	} else if result != nil {
 		logic = result.logic
 		if result.history != nil {
@@ -230,15 +244,18 @@ func (ss *SeasonSplitter) runLogicBuild(ctx context.Context, tmdbID int, cacheKe
 	var expires time.Time
 	ss.buildMu.Lock()
 	if err != nil {
-		var previous any
-		previous, expires, _ = ss.lastGoodCache.GetWithExpiration(cacheKey)
-		logic, _ = previous.(*model.LogicSeries)
+		if references.IsIncompleteReference(err) {
+			ss.incompleteCache.SetDefault(cacheKey, build.err)
+		}
+		logic, build.err, expires = ss.failedBuildFallbackLocked(cacheKey, build.err)
 	} else if logic != nil {
+		ss.incompleteCache.Delete(cacheKey)
 		ss.logicCache.Set(cacheKey, logic, cache.DefaultExpiration)
 		ss.lastGoodCache.Set(cacheKey, logic, cache.DefaultExpiration)
 	} else if originalInfo != nil {
+		ss.incompleteCache.Delete(cacheKey)
 		ss.logicCache.Set(cacheKey, checkedUnmodified{}, cache.DefaultExpiration)
-		ss.lastGoodCache.Delete(cacheKey)
+		ss.lastGoodCache.SetDefault(cacheKey, checkedUnmodified{})
 	}
 	build.logic = logic
 	delete(ss.builds, tmdbID)
@@ -256,13 +273,34 @@ func (ss *SeasonSplitter) runLogicBuild(ctx context.Context, tmdbID int, cacheKe
 	switch {
 	case err != nil:
 		outcome = "失败"
-		logBuildFailure(tmdbID, err, expires)
+		if references.IsIncompleteReference(err) {
+			outcome = "资料不足"
+			logger.WarnThrottled(fmt.Sprintf("分季资料不足:%d", tmdbID), references.IncompleteReferenceRetryInterval,
+				"分季参照资料暂不完整，稍后重试: tmdbID=%d, 使用完整旧结果=%t, 原因=%v", tmdbID, !expires.IsZero(), err)
+		} else {
+			logBuildFailure(tmdbID, err, expires)
+		}
 	case logic != nil:
 		outcome = "已修正"
 	case originalInfo != nil:
 		outcome = "保留原始结构"
 	}
 	logger.Info("分季构建完成: tmdbID=%d, 结果=%s, 输出结构=%v, 耗时=%s", tmdbID, outcome, counts, elapsed)
+}
+
+// 调用方持有 buildMu。原始结构回退必须有仍有效的完整检查记录；
+// 缓存未命中、旧虚拟映射到期或混合真实失败都不能证明原始编号可用。
+func (ss *SeasonSplitter) failedBuildFallbackLocked(cacheKey string, err *model.ServiceError) (*model.LogicSeries, *model.ServiceError, time.Time) {
+	previous, expires, _ := ss.lastGoodCache.GetWithExpiration(cacheKey)
+	switch result := previous.(type) {
+	case *model.LogicSeries:
+		return result, err, expires
+	case checkedUnmodified:
+		if references.IsIncompleteReference(err) {
+			return nil, nil, expires
+		}
+	}
+	return nil, err, time.Time{}
 }
 
 func logBuildFailure(tmdbID int, err error, expires time.Time) {
@@ -352,7 +390,7 @@ func (ss *SeasonSplitter) handleTwoSeasonsCheck(ctx context.Context, tvShow mode
 
 	isSequential, err := ss.bangumiAPI.IsFirstEpisodeSequential(ctx, int(idVal))
 	if err != nil {
-		if net.IsMetadataBusy(err) {
+		if net.IsMetadataBusy(err) || references.IsIncompleteReference(err) {
 			logger.Debug("Bangumi API GetSortAndEp 失败: %v", err)
 		} else {
 			logger.Error("Bangumi API GetSortAndEp 失败: %v", err)
@@ -409,7 +447,8 @@ func (source bangumiReferenceSource) lookup(ctx context.Context, tvShow model.TV
 				return nil, false, err
 			}
 			checkErr = err
-			logger.Warn("分季依据 bangumi 2季特殊检查失败，继续通用查询: %v", err)
+			logger.WarnThrottled(fmt.Sprintf("Bangumi 2季检查:%d", tvShow.ID), references.IncompleteReferenceRetryInterval,
+				"分季依据 bangumi 2季特殊检查失败，继续通用查询: %v", err)
 		} else if shouldSkip {
 			return nil, true, nil
 		}
@@ -475,11 +514,16 @@ func resolveSeriesReference(ctx context.Context, tvShow model.TVShow, priority [
 		logger.Info("分季依据尝试: tmdbID=%d, 依据=%s", tvShow.ID, referenceName)
 		entry, stop, err := source(ctx, tvShow)
 		if err != nil {
-			if metadataBuildAborted(err) {
-				return nil, err
-			}
 			failures = append(failures, err)
-			logger.Warn("分季依据 %s 获取信息失败: %v", referenceName, err)
+			if metadataBuildAborted(err) {
+				// 配额或取消只中止后续查询，不能抹掉此前阻止原始编号回退的资料不足错误。
+				return nil, errors.Join(failures...)
+			}
+			if references.IsIncompleteReference(err) {
+				logger.Debug("分季依据 %s 资料暂不完整: %v", referenceName, err)
+			} else {
+				logger.Warn("分季依据 %s 获取信息失败: %v", referenceName, err)
+			}
 			continue
 		}
 		if stop {
@@ -526,7 +570,7 @@ func (ss *SeasonSplitter) processTV(ctx context.Context, tmdbID int, originalInf
 		err = ctx.Err()
 	}
 	if err != nil {
-		if net.IsMetadataBusy(err) {
+		if net.IsMetadataBusy(err) || references.IsIncompleteReference(err) {
 			logger.Debug("获取剧集信息失败: %v", err)
 		} else {
 			logger.Error("获取剧集信息失败: %v", err)

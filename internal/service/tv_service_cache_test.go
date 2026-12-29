@@ -4,6 +4,7 @@ import (
 	"context"
 	"curetmdbanime/internal/model"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"curetmdbanime/internal/config"
+	"curetmdbanime/internal/net"
 	"curetmdbanime/internal/processor"
+	"curetmdbanime/internal/references"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,6 +31,86 @@ func TestTVServiceSummarizesSeasonsWithoutAirDate(t *testing.T) {
 	require.Equal(t, 1, show.NumberOfSeasons)
 	require.Equal(t, 1, show.NumberOfEpisodes)
 	require.Nil(t, show.Seasons[0].AirDate)
+}
+
+type fixedSeasonLogic struct {
+	logic *model.LogicSeries
+	err   *model.ServiceError
+}
+
+func (f fixedSeasonLogic) CachedLogicSeries(int) (*model.LogicSeries, bool) { return nil, false }
+
+func (f fixedSeasonLogic) GetLogicSeries(context.Context, int, map[string]any, url.Values) (*model.LogicSeries, *model.ServiceError) {
+	return f.logic, f.err
+}
+
+func TestTVServiceKeepsNumberingConsistentWhenReferenceIsIncomplete(t *testing.T) {
+	for _, previous := range []string{"none", "mixed failure", "mixed busy", "confirmed original", "virtual"} {
+		t.Run(previous, func(t *testing.T) {
+			old := config.AppSettings
+			t.Cleanup(func() { config.AppSettings = old })
+			var contentRequests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/3/tv/7":
+					fmt.Fprint(w, `{"id":7,"number_of_seasons":1,"number_of_episodes":2,"seasons":[{"season_number":1,"episode_count":2}]}`)
+				case "/3/tv/7/season/1":
+					contentRequests.Add(1)
+					fmt.Fprint(w, `{"season_number":1,"episodes":[{"id":101,"season_number":1,"episode_number":1},{"id":102,"season_number":1,"episode_number":2}]}`)
+				case "/3/tv/7/season/1/episode/1", "/3/tv/7/season/1/episode/2":
+					contentRequests.Add(1)
+					number := 1
+					if strings.HasSuffix(r.URL.Path, "/2") {
+						number = 2
+					}
+					fmt.Fprintf(w, `{"id":%d,"season_number":1,"episode_number":%d}`, 100+number, number)
+				default:
+					t.Errorf("unexpected upstream request: %s", r.URL)
+					w.WriteHeader(404)
+				}
+			}))
+			defer server.Close()
+			config.AppSettings.TmdbAPIURL = server.URL
+			config.AppSettings.Proxy = ""
+			provider := fixedSeasonLogic{err: model.NewServiceError(503, "资料不足", references.ErrIncompleteReference)}
+			seasonNumber, wantID := 1, 101
+			switch previous {
+			case "mixed failure":
+				provider.err = model.NewServiceError(500, "来源失败", errors.Join(references.ErrIncompleteReference, errors.New("HTTP 503")))
+			case "mixed busy":
+				provider.err = model.NewServiceError(500, "来源失败", errors.Join(references.ErrIncompleteReference, net.ErrMetadataBusy))
+			case "confirmed original":
+				provider.err = nil // 分季器已验证完整原始结果仍有效。
+			case "virtual":
+				one, two := 1, 2
+				provider.logic = &model.LogicSeries{}
+				provider.logic.AddSeason(nil, nil, 3, map[int]*model.EpisodeMap{1: {Type: "tv", SeasonNumber: &one, EpisodeNumber: &two}}, nil)
+				seasonNumber, wantID = 3, 102
+			}
+			svc := &TVService{splitter: provider, upstream: processor.NewUpstreamTMDB()}
+			show, showErr := svc.GetTVDetail(t.Context(), 7, nil)
+			season, seasonErr := svc.GetSeasonDetail(t.Context(), 7, seasonNumber, nil)
+			episode, episodeErr := svc.GetEpisodeDetail(t.Context(), 7, seasonNumber, 1, nil)
+			if previous == "none" || previous == "mixed failure" || previous == "mixed busy" {
+				require.Nil(t, show)
+				require.Nil(t, season)
+				require.Nil(t, episode)
+				for _, err := range []*model.ServiceError{showErr, seasonErr, episodeErr} {
+					require.Same(t, provider.err, err)
+				}
+				require.Zero(t, contentRequests.Load(), "没有完整编号依据时不能读取同编号的原始内容")
+				return
+			}
+			require.Nil(t, showErr)
+			require.Nil(t, seasonErr)
+			require.Nil(t, episodeErr)
+			require.Equal(t, seasonNumber, show.Seasons[0].SeasonNumber)
+			require.Equal(t, seasonNumber, season.SeasonNumber)
+			require.Equal(t, seasonNumber, episode.SeasonNumber)
+			require.Equal(t, wantID, season.Episodes[0].ID)
+			require.Equal(t, wantID, episode.ID)
+		})
+	}
 }
 
 func TestTVServiceReusesCheckedUnmodified(t *testing.T) {

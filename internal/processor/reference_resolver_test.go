@@ -9,6 +9,7 @@ import (
 
 	"curetmdbanime/internal/model"
 	"curetmdbanime/internal/net"
+	"curetmdbanime/internal/references"
 )
 
 func referenceTestShow(seasonCount int) model.TVShow {
@@ -24,6 +25,74 @@ func referenceTestShow(seasonCount int) model.TVShow {
 		show.Seasons = append(show.Seasons, model.Season{SeasonNumber: season, EpisodeCount: &count, AirDate: &airDate})
 	}
 	return show
+}
+
+func TestResolveSeriesReferenceContinuesAfterIncompleteSource(t *testing.T) {
+	for _, fallback := range []string{"complete", "empty", "failure"} {
+		t.Run(fallback, func(t *testing.T) {
+			want := &model.SeriesEntry{}
+			var calls int
+			entry, err := resolveSeriesReference(t.Context(), referenceTestShow(1), []string{"bangumi", "tvdb"},
+				func(context.Context, model.TVShow) (*model.SeriesEntry, error) { return nil, nil },
+				map[string]referenceSource{
+					"bangumi": func(context.Context, model.TVShow) (*model.SeriesEntry, bool, error) {
+						return nil, false, references.ErrIncompleteReference
+					},
+					"tvdb": func(context.Context, model.TVShow) (*model.SeriesEntry, bool, error) {
+						calls++
+						if fallback == "complete" {
+							return want, false, nil
+						}
+						if fallback == "failure" {
+							return nil, false, errors.New("HTTP 503")
+						}
+						return nil, false, nil
+					},
+				})
+			require.Equal(t, 1, calls)
+			if fallback == "complete" {
+				require.NoError(t, err)
+				require.Same(t, want, entry.SeriesEntry)
+			} else {
+				require.Nil(t, entry)
+				require.ErrorIs(t, err, references.ErrIncompleteReference)
+				require.Equal(t, fallback == "empty", references.IsIncompleteReference(err))
+			}
+		})
+	}
+}
+
+func TestResolveSeriesReferenceKeepsIncompleteErrorWhenFallbackAborts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"metadata busy", net.ErrMetadataBusy},
+		{"metadata timeout", net.ErrMetadataTimeout},
+		{"canceled", context.Canceled},
+		{"deadline exceeded", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			entry, err := resolveSeriesReference(t.Context(), referenceTestShow(1), []string{"bangumi", "tvdb"},
+				func(context.Context, model.TVShow) (*model.SeriesEntry, error) { return nil, nil },
+				map[string]referenceSource{
+					"bangumi": func(context.Context, model.TVShow) (*model.SeriesEntry, bool, error) {
+						calls = append(calls, "bangumi")
+						return nil, false, references.ErrIncompleteReference
+					},
+					"tvdb": func(context.Context, model.TVShow) (*model.SeriesEntry, bool, error) {
+						calls = append(calls, "tvdb")
+						return nil, false, tc.err
+					},
+				})
+			require.Equal(t, []string{"bangumi", "tvdb"}, calls)
+			require.Nil(t, entry)
+			require.ErrorIs(t, err, references.ErrIncompleteReference, "提前中止也不能丢弃此前的资料不足错误")
+			require.ErrorIs(t, err, tc.err)
+			require.False(t, references.IsIncompleteReference(err), "混合错误不能进入纯资料不足的重试缓存")
+		})
+	}
 }
 
 func TestResolveSeriesReferenceKeepsCureTMDbFirst(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 
 	"curetmdbanime/internal/logger"
 	"curetmdbanime/internal/model"
+	"curetmdbanime/internal/references"
 	"curetmdbanime/internal/service"
 )
 
@@ -42,7 +43,13 @@ func handleError(ginContext *gin.Context, serviceErr *model.ServiceError) {
 		return // 没有错误, 不处理
 	}
 
-	logger.Error("API 错误: 代码=%d, 消息=%s, 错误=%v", serviceErr.Code, serviceErr.Message, serviceErr.Err)
+	if references.IsIncompleteReference(serviceErr) {
+		ginContext.Header("Retry-After", strconv.Itoa(int(references.IncompleteReferenceRetryInterval/time.Second)))
+		logger.WarnThrottled("API 参照资料不足:"+ginContext.Param("tmdb_id"), references.IncompleteReferenceRetryInterval,
+			"API 参照资料暂不完整: 代码=%d, 消息=%s, 错误=%v", serviceErr.Code, serviceErr.Message, serviceErr.Err)
+	} else {
+		logger.Error("API 错误: 代码=%d, 消息=%s, 错误=%v", serviceErr.Code, serviceErr.Message, serviceErr.Err)
+	}
 
 	statusCode := serviceErr.Code
 	if statusCode == 0 {

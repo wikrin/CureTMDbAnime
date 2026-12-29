@@ -238,10 +238,35 @@ func (b *BangumiAPIClient) invoke(ctx context.Context, method, endpoint string, 
 	}
 
 	if method == http.MethodGet && result != nil {
-		b.cache.Set(cacheKey, result, cache.DefaultExpiration)
+		b.cache.Set(cacheKey, result, b.responseCacheTTL(endpoint, result))
 	}
 
 	return result, nil
+}
+
+// 不完整详情和集序响应只短暂缓存；缓存命中不续期，保证后续能重新检查资料。
+func (b *BangumiAPIClient) responseCacheTTL(endpoint string, result any) time.Duration {
+	data, ok := result.(map[string]any)
+	if !ok {
+		return cache.DefaultExpiration
+	}
+	path, _, _ := strings.Cut(endpoint, "?")
+	episodesPath, _, _ := strings.Cut(b.urls["episodes"], "?")
+	if path == episodesPath {
+		episodes, ok := data[BangumiResponseDataKey].([]any)
+		if !ok || len(episodes) == 0 {
+			return IncompleteReferenceRetryInterval
+		}
+		first, _ := episodes[0].(map[string]any)
+		if _, _, ok := bangumiEpisodeOrder(first); !ok {
+			return IncompleteReferenceRetryInterval
+		}
+	} else if strings.HasPrefix(endpoint, strings.TrimSuffix(b.urls["detail"], "%d")) && !strings.HasSuffix(path, "/subjects") {
+		if _, estimated := bangumiEpisodeCount(data); estimated {
+			return IncompleteReferenceRetryInterval
+		}
+	}
+	return cache.DefaultExpiration
 }
 
 // 在 Bangumi 上搜索条目
@@ -584,17 +609,21 @@ func (b *BangumiAPIClient) IsFirstEpisodeSequential(ctx context.Context, sid int
 		return false, fmt.Errorf("Bangumi ID '%d' 比较顺序号序与剧集号失败: 获取剧集失败: %w", sid, err)
 	}
 	if len(episodes) == 0 {
-		return false, fmt.Errorf("Bangumi ID '%d' 比较顺序号序与剧集号失败: 剧集列表为空", sid)
+		return false, fmt.Errorf("%w: Bangumi ID '%d' 剧集列表为空，无法判断集序", ErrIncompleteReference, sid)
 	}
 
-	ep0 := episodes[0]
-	sortData, sortOK := ep0[BangumiSortKey].(float64)
-	epData, epOK := ep0[BangumiEpKey].(float64)
-	if !sortOK || !epOK {
-		return false, nil
+	sortData, epData, ok := bangumiEpisodeOrder(episodes[0])
+	if !ok {
+		return false, fmt.Errorf("%w: Bangumi ID '%d' 首集缺少有效 sort 或 ep，无法判断集序", ErrIncompleteReference, sid)
 	}
 
 	return int(sortData) == int(epData), nil
+}
+
+func bangumiEpisodeOrder(episode map[string]any) (float64, float64, bool) {
+	sortData, sortOK := episode[BangumiSortKey].(float64)
+	epData, epOK := episode[BangumiEpKey].(float64)
+	return sortData, epData, sortOK && epOK
 }
 
 // 从名称中提取季度号

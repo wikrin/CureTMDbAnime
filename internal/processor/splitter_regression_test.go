@@ -123,6 +123,165 @@ func originalTestShow() map[string]any {
 	return map[string]any{"id": 7, "name": "test", "original_name": "test", "first_air_date": "2024-01-01", "vote_average": 8.0, "number_of_seasons": 1, "seasons": []any{map[string]any{"season_number": 1, "episode_count": 10, "air_date": "2024-01-01"}}}
 }
 
+type incompleteReferenceFixture struct {
+	ss       *SeasonSplitter
+	original map[string]any
+	mode     atomic.Int32 // 0 为明确无匹配，1 为资料不足，2 为真实请求失败。
+	searches atomic.Int32
+}
+
+func newIncompleteReferenceFixture(t *testing.T) *incompleteReferenceFixture {
+	t.Helper()
+	f := &incompleteReferenceFixture{original: originalTestShow()}
+	f.ss = splitterTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v0/search/subjects":
+			f.searches.Add(1)
+			switch f.mode.Load() {
+			case 0:
+				fmt.Fprint(w, `{"data":[]}`)
+			case 1:
+				fmt.Fprint(w, `{"data":[{"id":1}]}`)
+			default:
+				w.WriteHeader(503)
+				fmt.Fprint(w, `{"error":"temporary"}`)
+			}
+		case "/v0/subjects/1/subjects":
+			fmt.Fprint(w, `[{"id":2,"relation":"续集"}]`)
+		case "/v0/subjects/2/subjects":
+			fmt.Fprint(w, `[]`)
+		case "/v0/subjects/1":
+			fmt.Fprint(w, `{"name":"test","eps":12}`)
+		case "/v0/subjects/2":
+			fmt.Fprint(w, `{"name":"test Final Season","eps":0}`)
+		case "/v0/episodes":
+			fmt.Fprint(w, `{"data":[]}`)
+		default:
+			t.Errorf("unexpected request: %s", r.URL)
+			w.WriteHeader(404)
+		}
+	})
+	configureSplitterReference(t, f.ss, `{}`)
+	config.AppSettings.ReferencePriority = []string{"bangumi"}
+	config.AppSettings.BangumiAPIURL = config.AppSettings.TmdbAPIURL
+	f.ss.bangumiAPI = references.NewBangumiAPIClient()
+	f.original["origin_country"] = []string{"JP"}
+	f.original["genres"] = []any{map[string]any{"id": float64(16)}}
+	return f
+}
+
+func TestIncompleteBuildUsesOnlyUnexpiredCompleteResults(t *testing.T) {
+	for _, previous := range []string{"none", "original", "virtual"} {
+		t.Run(previous, func(t *testing.T) {
+			f := newIncompleteReferenceFixture(t)
+			ss := f.ss
+			key := "logic_series_7"
+			var want *model.LogicSeries
+			ss.GetLogicCache()
+			if previous == "original" {
+				logic, err := ss.GetLogicSeries(t.Context(), 7, f.original, nil)
+				require.Nil(t, err)
+				require.Nil(t, logic)
+				ss.logicCache.Delete(key)
+			} else if previous == "virtual" {
+				want = &model.LogicSeries{Seasons: []*model.LogicSeason{{SeasonNumber: 3, EpisodesMap: map[int]*model.EpisodeMap{1: {Type: "tv"}}}}}
+				ss.lastGoodCache.SetDefault(key, want)
+			}
+			_, deadline, _ := ss.lastGoodCache.GetWithExpiration(key)
+			f.mode.Store(1)
+			before := f.searches.Load()
+			for range 3 {
+				logic, err := ss.GetLogicSeries(t.Context(), 7, f.original, nil)
+				require.Same(t, want, logic)
+				if previous == "original" {
+					require.Nil(t, err, "只有有效的完整原始结果才允许回退")
+				} else {
+					require.NotNil(t, err)
+					require.Equal(t, http.StatusServiceUnavailable, err.Code)
+					require.True(t, references.IsIncompleteReference(err))
+				}
+				_, found := ss.CachedLogicSeries(7)
+				require.False(t, found, "临时回退不能缓存成无需修正")
+				require.Same(t, want, ss.MappingSnapshot(7))
+			}
+			require.Equal(t, before+1, f.searches.Load(), "等待重试期间不应重新查询参照")
+			_, after, _ := ss.lastGoodCache.GetWithExpiration(key)
+			require.Equal(t, deadline, after, "回退不得延长完整结果的有效期")
+
+			if previous != "none" {
+				old, _ := ss.lastGoodCache.Get(key)
+				ss.lastGoodCache.Set(key, old, time.Nanosecond)
+				require.Eventually(t, func() bool { _, ok := ss.lastGoodCache.Get(key); return !ok }, time.Second, time.Millisecond)
+				logic, err := ss.GetLogicSeries(t.Context(), 7, f.original, nil)
+				require.Nil(t, logic, "等待重试期间也不能使用已到期的快照")
+				require.NotNil(t, err)
+				require.Equal(t, 503, err.Code)
+				require.Equal(t, before+1, f.searches.Load())
+			}
+
+			// 重试间隔结束后，明确无匹配的完整检查可以恢复正常缓存。
+			cached, _, _ := ss.incompleteCache.GetWithExpiration(key)
+			ss.incompleteCache.Set(key, cached, time.Nanosecond)
+			require.Eventually(t, func() bool { _, ok := ss.incompleteCache.Get(key); return !ok }, time.Second, time.Millisecond)
+			f.mode.Store(0)
+			logic, err := ss.GetLogicSeries(t.Context(), 7, f.original, nil)
+			require.Nil(t, err)
+			require.Nil(t, logic)
+			_, found := ss.CachedLogicSeries(7)
+			require.True(t, found)
+			require.Equal(t, before+2, f.searches.Load())
+		})
+	}
+}
+
+func TestIncompleteBuildCooldownSharesConcurrentRequests(t *testing.T) {
+	f := newIncompleteReferenceFixture(t)
+	f.mode.Store(1)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			logic, err := f.ss.GetLogicSeries(t.Context(), 7, f.original, nil)
+			if logic != nil || err == nil || err.Code != 503 {
+				t.Errorf("unexpected incomplete result: %v, %v", logic, err)
+			}
+		}()
+	}
+	wg.Wait()
+	require.EqualValues(t, 1, f.searches.Load())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := f.ss.GetLogicSeries(ctx, 7, f.original, nil)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestCompleteOriginalDoesNotHideRealSourceFailure(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprint("mixed=", mixed), func(t *testing.T) {
+			f := newIncompleteReferenceFixture(t)
+			_, err := f.ss.GetLogicSeries(t.Context(), 7, f.original, nil)
+			require.Nil(t, err)
+			f.ss.logicCache.Delete("logic_series_7")
+			if mixed {
+				f.mode.Store(1)
+				require.NoError(t, os.WriteFile(filepath.Join(config.AppSettings.DataDir, "curetmdb.json"), []byte(`{"7":{"seasons":false}}`), 0600))
+				f.ss.cureTMDb = references.NewCureTMDb()
+			} else {
+				f.mode.Store(2)
+			}
+			for range 2 {
+				logic, err := f.ss.GetLogicSeries(t.Context(), 7, f.original, nil)
+				require.Nil(t, logic)
+				require.NotNil(t, err)
+				require.False(t, references.IsIncompleteReference(err))
+				require.Equal(t, 500, err.Code)
+			}
+			require.EqualValues(t, 3, f.searches.Load(), "真实请求失败不进入资料不足的等待缓存")
+		})
+	}
+}
+
 func TestGetLogicSeriesSingleflightCancellation(t *testing.T) {
 	var calls atomic.Int32
 	started, release := make(chan struct{}), make(chan struct{})
