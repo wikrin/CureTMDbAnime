@@ -1,0 +1,32 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+
+  // 默认仅安全更新
+  "extends": ["security:only-security-updates"],
+
+  // 人工合并
+  "automerge": false,
+
+  // 大版本默认分开
+  "separateMajorMinor": true,
+
+  "vulnerabilityAlerts": {
+    // Actions 合组，其他大版本修复按依赖拆分
+    "groupName": "{{#if (equals manager 'github-actions')}}GitHub Actions{{else if isMajor}}{{{depName}}} 安全修复{{else}}安全修复{{/if}}",
+    "groupSlug": "{{#if (equals manager 'github-actions')}}github-actions{{else if isMajor}}security-{{{depNameSanitized}}}{{else}}security-fixes{{/if}}",
+
+    // 使用最低修复版本
+    "vulnerabilityFixStrategy": "lowest",
+  },
+
+  "packageRules": [
+    {
+      // Actions 所有版本更新合组
+      "matchManagers": ["github-actions"],
+      "enabled": true,
+      "groupName": "GitHub Actions",
+      "groupSlug": "github-actions",
+      "separateMajorMinor": false,
+    },
+  ],
+}
